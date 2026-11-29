@@ -1,0 +1,345 @@
+{
+  "livingmemory": {
+    "description": "LivingMemory 桥接",
+    "type": "object",
+    "items": {
+      "data_dir": {
+        "description": "LivingMemory 数据目录",
+        "type": "string",
+        "default": "",
+        "hint": "留空自动使用同级 plugin_data/astrbot_plugin_livingmemory；可填绝对路径或相对 data/ 的路径"
+      }
+    }
+  },
+  "capture": {
+    "description": "捕获设置",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用全量聊天记录捕获",
+        "type": "bool",
+        "default": true
+      },
+      "follow_livingmemory_blacklist": {
+        "description": "跟随 LivingMemory 群聊黑名单",
+        "type": "bool",
+        "default": true,
+        "hint": "命中的会话不写入、不建窗口、不 embedding；历史数据保留但所有检索都排除"
+      },
+      "store_raw_json": {
+        "description": "保存原始事件 JSON",
+        "type": "bool",
+        "default": false,
+        "hint": "会增加数据库体积；默认只保存结构化文本与元数据"
+      },
+      "include_tool_messages": {
+        "description": "保存工具调用消息",
+        "type": "bool",
+        "default": false,
+        "hint": "默认只保存用户与 bot 的最终文本"
+      },
+      "window_size": {
+        "description": "窗口消息数",
+        "type": "int",
+        "default": 8,
+        "hint": "用于窗口级 embedding，建议 6-12"
+      },
+      "window_overlap": {
+        "description": "窗口重叠消息数",
+        "type": "int",
+        "default": 2
+      },
+      "window_idle_seconds": {
+        "description": "空闲窗口落盘秒数",
+        "type": "int",
+        "default": 120,
+        "hint": "不足一个完整窗口时，消息静默超过该时长后仍会生成窗口"
+      },
+      "batch_size": {
+        "description": "批量写入消息数",
+        "type": "int",
+        "default": 50
+      },
+      "flush_interval_ms": {
+        "description": "批量写入最大等待毫秒",
+        "type": "int",
+        "default": 500
+      },
+      "redact_patterns": {
+        "description": "脱敏正则（每行一个）",
+        "type": "list",
+        "default": [],
+        "hint": "命中内容会被替换为 [REDACTED]"
+      }
+    }
+  },
+  "storage": {
+    "description": "存储设置",
+    "type": "object",
+    "items": {
+      "db_path": {
+        "description": "数据库路径",
+        "type": "string",
+        "default": "",
+        "hint": "留空使用 data/plugin_data/astrbot_plugin_livingarchive/archive.db"
+      },
+      "retention_days": {
+        "description": "保留天数",
+        "type": "int",
+        "default": 0,
+        "hint": "0 表示永久保留"
+      },
+      "backup_enabled": {
+        "description": "每日备份",
+        "type": "bool",
+        "default": true
+      },
+      "backup_keep_days": {
+        "description": "备份保留天数",
+        "type": "int",
+        "default": 7
+      },
+      "maintenance_hour": {
+        "description": "每日维护小时",
+        "type": "int",
+        "default": 4,
+        "hint": "0-23，默认凌晨 4 点；-1 表示任意小时。首次启动仍会立即补一次备份"
+      },
+      "audit_keep_days": {
+        "description": "工具审计保留天数",
+        "type": "int",
+        "default": 30,
+        "hint": "0 表示永久保留"
+      },
+      "max_messages": {
+        "description": "消息数上限",
+        "type": "int",
+        "default": 0,
+        "hint": "0 表示不限制；超出时优先删除最旧消息并重建窗口"
+      },
+      "max_db_mb": {
+        "description": "数据库大小上限 MB",
+        "type": "int",
+        "default": 0,
+        "hint": "0 表示不限制；超出时删除最旧消息并 VACUUM"
+      },
+      "auto_compact": {
+        "description": "低峰自动 VACUUM",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "embedding": {
+    "description": "Embedding 设置",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用窗口 embedding",
+        "type": "bool",
+        "default": true
+      },
+      "mode": {
+        "description": "Embedding 粒度",
+        "type": "string",
+        "default": "window",
+        "options": ["window", "message"],
+        "hint": "window=每 8 条一个窗口；message=每条消息单独 embedding（成本高很多）"
+      },
+      "provider_id": {
+        "description": "Embedding Provider ID",
+        "type": "string",
+        "default": "",
+        "hint": "留空时使用 AstrBot 第一个 Embedding Provider；建议与 LivingMemory 保持一致"
+      },
+      "batch_size": {
+        "description": "Embedding 批大小",
+        "type": "int",
+        "default": 16
+      },
+      "max_chars": {
+        "description": "单个窗口最大字符数",
+        "type": "int",
+        "default": 2000
+      }
+    }
+  },
+  "search": {
+    "description": "检索设置",
+    "type": "object",
+    "items": {
+      "top_k": {
+        "description": "默认返回条数",
+        "type": "int",
+        "default": 5
+      },
+      "bm25_candidates": {
+        "description": "BM25 候选数",
+        "type": "int",
+        "default": 80
+      },
+      "vector_candidates": {
+        "description": "向量窗口候选数",
+        "type": "int",
+        "default": 40
+      },
+      "rerank_enabled": {
+        "description": "启用外部 Rerank 精排",
+        "type": "bool",
+        "default": false,
+        "hint": "需要 AstrBot 已配置 Rerank Provider；关闭时只做 BM25 + 向量 RRF"
+      },
+      "rerank_provider_id": {
+        "description": "Rerank Provider ID",
+        "type": "string",
+        "default": "",
+        "hint": "留空时自动使用第一个可用的 Rerank Provider"
+      },
+      "rerank_candidates": {
+        "description": "送入 Rerank 的候选数",
+        "type": "int",
+        "default": 20
+      },
+      "ann_enabled": {
+        "description": "启用 FAISS ANN 索引",
+        "type": "bool",
+        "default": true,
+        "hint": "窗口数达到 ann_min_vectors 时使用 HNSW；FAISS 不可用或索引失败时自动回退 numpy"
+      },
+      "ann_min_vectors": {
+        "description": "ANN 最小窗口数",
+        "type": "int",
+        "default": 1000
+      },
+      "ann_ef_search": {
+        "description": "HNSW efSearch",
+        "type": "int",
+        "default": 64,
+        "hint": "越大召回越高、越慢"
+      },
+      "rrf_k": {
+        "description": "RRF 平滑常数 k",
+        "type": "int",
+        "default": 60
+      },
+      "bm25_weight": {
+        "description": "BM25 权重",
+        "type": "float",
+        "default": 1.0
+      },
+      "exact_weight": {
+        "description": "精确短语权重",
+        "type": "float",
+        "default": 1.2
+      },
+      "vector_weight": {
+        "description": "向量权重",
+        "type": "float",
+        "default": 0.9
+      },
+      "time_decay_days": {
+        "description": "时间衰减半衰期天数",
+        "type": "int",
+        "default": 30,
+        "hint": "0 表示关闭；越新的消息分数越高"
+      },
+      "sender_boost": {
+        "description": "发送者匹配加成",
+        "type": "float",
+        "default": 0.01,
+        "hint": "查询里出现发送者昵称/ID 时，给该发送者的消息加成"
+      },
+      "current_session_weight": {
+        "description": "当前会话偏好加成",
+        "type": "float",
+        "default": 0.003
+      },
+      "mmr_lambda": {
+        "description": "MMR 多样性 lambda",
+        "type": "float",
+        "default": 0.7,
+        "hint": "1.0 关闭 MMR；越小越强调多样性"
+      },
+      "aggregate_enabled": {
+        "description": "聚合多人重复说的同一件事",
+        "type": "bool",
+        "default": true
+      },
+      "aggregate_similarity": {
+        "description": "聚合相似度阈值",
+        "type": "float",
+        "default": 0.62
+      },
+      "aggregate_window_hours": {
+        "description": "聚合时间窗口小时",
+        "type": "int",
+        "default": 6
+      },
+      "aggregate_max": {
+        "description": "每条结果最多聚合条数",
+        "type": "int",
+        "default": 5
+      },
+      "context_before": {
+        "description": "命中消息前文条数",
+        "type": "int",
+        "default": 2
+      },
+      "context_after": {
+        "description": "命中消息后文条数",
+        "type": "int",
+        "default": 2
+      },
+      "max_chars": {
+        "description": "工具结果最大字符数",
+        "type": "int",
+        "default": 1500
+      },
+      "max_tool_calls_per_turn": {
+        "description": "单轮工具最大调用次数",
+        "type": "int",
+        "default": 3
+      },
+      "cache_seconds": {
+        "description": "相同查询缓存秒数",
+        "type": "int",
+        "default": 30,
+        "hint": "0 表示禁用缓存；缓存只保存工具结果，不改变审计"
+      }
+    }
+  },
+  "access": {
+    "description": "作用域与审计",
+    "type": "object",
+    "items": {
+      "follow_livingmemory_scope": {
+        "description": "跟随 LivingMemory 作用域模式",
+        "type": "bool",
+        "default": true,
+        "hint": "session 仅当前会话；user 允许跨会话但只返回本人与 bot 消息；global 全量"
+      },
+      "log_query_text": {
+        "description": "审计日志记录查询原文",
+        "type": "bool",
+        "default": false,
+        "hint": "默认只记录 query hash，避免留存敏感查询"
+      },
+      "verify_tool_admin_only": {
+        "description": "verify_archive_memory 仅管理员可用",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "tools": {
+    "description": "LLM 工具",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "注册 search/read/verify 工具",
+        "type": "bool",
+        "default": true
+      }
+    }
+  }
+}

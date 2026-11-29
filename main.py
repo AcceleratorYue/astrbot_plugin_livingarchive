@@ -1,0 +1,1011 @@
+"""LivingArchive: persistent raw chat archive for AstrBot.
+
+Captures all messages (except LivingMemory-blacklisted sessions), indexes them
+with BM25 + window embeddings, and exposes raw-record search tools. It is an
+evidence layer next to LivingMemory, not a second summarizer.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+import time
+import uuid
+import weakref
+import zlib
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
+from astrbot.api.event.filter import CustomFilter, PermissionType, permission_type
+from astrbot.api.platform import MessageType
+from astrbot.api.provider import LLMResponse, ProviderRequest
+from astrbot.api.star import Context, Star, StarTools
+
+from .core.access import PolicyManager, is_blacklisted
+from .core.config import as_bool, cfg
+from .core.embedding import EmbeddingService
+from .core.importer import import_journal
+from .core.lm_bridge import LivingMemoryBridge
+from .core.maintenance import MaintenanceService
+from .core.page_api import ArchivePageApi
+from .core.persona import resolve_persona_id
+from .core.search import ArchiveSearch
+from .core.store import ArchiveStore
+from .core.text import (
+    component_type,
+    dedup_hash,
+    dump_json,
+    extract_message_content,
+    format_ts,
+    reply_target,
+    safe_timestamp,
+    sha1_text,
+    truncate,
+)
+from .core.tools import ArchiveReadTool, ArchiveSearchTool, ArchiveVerifyTool
+
+_ACTIVE_PLUGIN_REF: weakref.ReferenceType | None = None
+
+
+def set_active_plugin(plugin: Any) -> None:
+    global _ACTIVE_PLUGIN_REF
+    _ACTIVE_PLUGIN_REF = weakref.ref(plugin) if plugin is not None else None
+
+
+def get_active_plugin() -> Any:
+    if _ACTIVE_PLUGIN_REF is None:
+        return None
+    return _ACTIVE_PLUGIN_REF()
+
+
+class ArchiveCaptureFilter(CustomFilter):
+    """Schedule capture for every event without waking AstrBot's pipeline."""
+
+    def __init__(self, raise_error: bool = True, plugin: Any = None, **kwargs: Any) -> None:
+        if not isinstance(raise_error, bool) and plugin is None:
+            plugin = raise_error
+            raise_error = True
+        super().__init__(raise_error=raise_error, **kwargs)
+
+    def filter(self, event: AstrMessageEvent, cfg_data: Any) -> bool:
+        plugin = get_active_plugin()
+        if plugin is None or getattr(plugin, "_terminating", False):
+            return False
+        try:
+            plugin._schedule_capture(event, role="user")
+        except Exception as exc:
+            logger.debug(f"[LivingArchive] passive capture scheduling failed: {exc}")
+        return False
+
+
+class LivingArchivePlugin(Star):
+    def __init__(self, context: Context, config: dict[str, Any]):
+        super().__init__(context)
+        self.context = context
+        self.config = config or {}
+        self.data_dir = Path(str(StarTools.get_data_dir("astrbot_plugin_livingarchive")))
+        configured_db = str(cfg(self.config, "storage.db_path", "") or "").strip()
+        db_path = Path(configured_db) if configured_db else self.data_dir / "archive.db"
+        if not db_path.is_absolute():
+            db_path = self.data_dir / db_path
+        self.db_path = db_path
+        self.policy = PolicyManager(
+            str(self.data_dir),
+            follow_scope=as_bool(cfg(self.config, "access.follow_livingmemory_scope", True), True),
+        )
+        self.store = ArchiveStore(self.db_path)
+        self.embedding = EmbeddingService(self)
+        self.search = ArchiveSearch(self)
+        self.maintenance = MaintenanceService(self)
+        self.page_api = ArchivePageApi(self)
+        self.lm_bridge = LivingMemoryBridge(
+            str(self.data_dir),
+            str(cfg(self.config, "livingmemory.data_dir", "") or ""),
+        )
+        self.page_api.register_routes()
+        self._capture_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self._tasks: set[asyncio.Task] = set()
+        self._writer_task: asyncio.Task | None = None
+        self._partial_task: asyncio.Task | None = None
+        self._initialized = False
+        self._terminating = False
+        self._llm_tools_registered = False
+        self._last_partial_flush = 0.0
+        self._tool_cache: dict[str, tuple[float, str, int, bool]] = {}
+        set_active_plugin(self)
+        self._track(self._initialize())
+
+    # ------------------------------------------------------------------ lifecycle
+    def _track(self, coro: Any) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._on_task_done)
+        return task
+
+    def _on_task_done(self, task: asyncio.Task) -> None:
+        self._tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(f"[LivingArchive] background task failed: {exc}", exc_info=exc)
+
+    async def _initialize(self) -> None:
+        try:
+            await self.store.open()
+            await self.embedding.resolve()
+            self.embedding.start()
+            await self.maintenance.start()
+            self._writer_task = self._track(self._writer_loop())
+            self._partial_task = self._track(self._partial_loop())
+            if as_bool(cfg(self.config, "tools.enabled", True), True):
+                self._register_tools()
+            self._initialized = True
+            meta = await self.store.session_meta()
+            logger.info(
+                f"[LivingArchive] 初始化完成: 消息 {meta['messages']} 条, "
+                f"会话 {meta['sessions']} 个, 窗口 {meta['windows']} 个, DB {self.db_path}"
+            )
+        except Exception as exc:
+            logger.error(f"[LivingArchive] 初始化失败: {exc}", exc_info=True)
+
+    def _register_tools(self) -> None:
+        if self._llm_tools_registered:
+            return
+        try:
+            self.context.add_llm_tools(
+                ArchiveSearchTool(plugin=self),
+                ArchiveReadTool(plugin=self),
+                ArchiveVerifyTool(plugin=self),
+            )
+            self._llm_tools_registered = True
+            logger.info(
+                "[LivingArchive] 已注册 search_chat_archive / read_chat_archive / verify_archive_memory"
+            )
+        except Exception as exc:
+            logger.warning(f"[LivingArchive] 注册 LLM 工具失败: {exc}")
+
+    async def terminate(self) -> None:
+        self._terminating = True
+        set_active_plugin(None)
+        try:
+            await asyncio.wait_for(self._capture_queue.join(), timeout=5)
+        except asyncio.TimeoutError:
+            logger.warning("[LivingArchive] 关闭时仍有未写入消息，等待超时")
+        for task in (self._writer_task, self._partial_task):
+            if task is not None:
+                task.cancel()
+        await self.maintenance.stop()
+        await self.embedding.stop()
+        try:
+            await self.store.close()
+        except Exception:
+            pass
+        logger.info("[LivingArchive] 已关闭")
+
+    # ------------------------------------------------------------------ capture
+    @property
+    def enabled(self) -> bool:
+        return as_bool(cfg(self.config, "capture.enabled", True), True)
+
+    def _schedule_capture(
+        self,
+        event: AstrMessageEvent,
+        *,
+        role: str,
+        resp: LLMResponse | None = None,
+    ) -> None:
+        if not self.enabled or self._terminating or not self._initialized:
+            return
+        try:
+            if role == "user" and str(event.get_sender_id() or "") == str(event.get_self_id() or ""):
+                return
+        except Exception:
+            pass
+        if self._skip_event(event):
+            return
+        self._track(self._capture_event(event, role=role, resp=resp))
+    def _skip_event(self, event: AstrMessageEvent) -> bool:
+        try:
+            if getattr(event, "event_kind", "") == "agent_wakeup":
+                return True
+            if str(event.get_platform_name() or "").lower() == "cron":
+                return True
+        except Exception:
+            pass
+        try:
+            session_id = str(event.unified_msg_origin or "")
+            group_id = str(event.get_group_id() or "")
+        except Exception:
+            return True
+        if not session_id:
+            return True
+        return self.policy.is_blacklisted(session_id, group_id)
+
+    async def _capture_event(
+        self,
+        event: AstrMessageEvent,
+        *,
+        role: str,
+        resp: LLMResponse | None = None,
+    ) -> None:
+        try:
+            row = await self._build_row(event, role=role, resp=resp)
+            if row is None:
+                return
+            await self._capture_queue.put(row)
+        except Exception as exc:
+            logger.debug(f"[LivingArchive] capture failed: {exc}")
+
+    def _redact(self, text: str) -> str:
+        patterns = cfg(self.config, "capture.redact_patterns", []) or []
+        if not isinstance(patterns, list):
+            return text
+        result = str(text or "")
+        for raw in patterns:
+            pattern = str(raw or "").strip()
+            if not pattern:
+                continue
+            try:
+                result = re.sub(pattern, "[REDACTED]", result)
+            except re.error:
+                logger.warning(f"[LivingArchive] invalid redact pattern ignored: {pattern!r}")
+        return result
+
+    def _window_settings(self) -> tuple[int, int]:
+        mode = str(cfg(self.config, "embedding.mode", "window") or "window").lower()
+        if mode == "message":
+            return 1, 0
+        try:
+            window_size = max(2, int(cfg(self.config, "capture.window_size", 8)))
+        except (TypeError, ValueError):
+            window_size = 8
+        try:
+            overlap = max(0, int(cfg(self.config, "capture.window_overlap", 2)))
+        except (TypeError, ValueError):
+            overlap = 2
+        return window_size, overlap
+
+    async def _build_row(
+        self,
+        event: AstrMessageEvent,
+        *,
+        role: str,
+        resp: LLMResponse | None = None,
+    ) -> dict[str, Any] | None:
+        session_id = str(event.unified_msg_origin or "")
+        if not session_id:
+            return None
+        platform = ""
+        group_id = ""
+        try:
+            platform = str(event.get_platform_name() or "")
+            group_id = str(event.get_group_id() or "")
+        except Exception:
+            pass
+        is_group = False
+        try:
+            is_group = event.get_message_type() == MessageType.GROUP_MESSAGE
+        except Exception:
+            is_group = bool(group_id)
+        turn_id = ""
+        try:
+            turn_id = str(event.get_extra("archive_turn_id", "") or "")
+        except Exception:
+            turn_id = ""
+        persona_id = ""
+        try:
+            persona_id = str(await resolve_persona_id(self.context, event) or "")
+        except Exception:
+            persona_id = ""
+        if role == "user":
+            content = self._redact(await extract_message_content(event))
+            if not content:
+                return None
+            if not turn_id:
+                turn_id = uuid.uuid4().hex
+                try:
+                    event.set_extra("archive_turn_id", turn_id)
+                except Exception:
+                    pass
+            sender_id = str(event.get_sender_id() or "")
+            sender_name = str(event.get_sender_name() or "")
+            sender_identity = self.policy.identity(platform, sender_id, sender_name)
+            message_id = str(getattr(event.message_obj, "message_id", "") or "")
+            timestamp = safe_timestamp(getattr(event.message_obj, "timestamp", None))
+            content_type = component_type(event)
+            reply_to = reply_target(event)
+            raw_json = None
+            if as_bool(cfg(self.config, "capture.store_raw_json", False), False):
+                try:
+                    raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
+                    payload = self._redact(dump_json(raw)).encode("utf-8", "replace")
+                    if len(payload) <= 50_000:
+                        raw_json = zlib.compress(payload)
+                except Exception:
+                    raw_json = None
+            digest = dedup_hash(platform, session_id, "user", message_id, timestamp, content, sender_id)
+        elif role == "tool":
+            names = [str(item) for item in (getattr(resp, "tools_call_name", None) or [])]
+            args = getattr(resp, "tools_call_args", None) or []
+            text = str(getattr(resp, "completion_text", "") or "").strip()
+            payload = f"[tool: {', '.join(names) or 'unknown'}]"
+            if args:
+                payload += " " + dump_json(args)
+            if text:
+                payload += " " + text
+            content = self._redact(payload)[:2000]
+            if not content:
+                return None
+            if not turn_id:
+                turn_id = uuid.uuid4().hex
+            sender_id = str(event.get_self_id() or "")
+            sender_name = "Bot"
+            sender_identity = f"bot:{sender_id}" if sender_id else "bot"
+            message_id = ""
+            timestamp = time.time()
+            content_type = "tool"
+            reply_to = ""
+            raw_json = None
+            digest = sha1_text(f"{platform}|{session_id}|tool|{turn_id}|{content}")
+        else:
+            text = str(getattr(resp, "completion_text", "") or "").strip() if resp is not None else ""
+            if not text:
+                return None
+            if not turn_id:
+                turn_id = uuid.uuid4().hex
+            content = self._redact(text)
+            sender_id = str(event.get_self_id() or "")
+            sender_name = "Bot"
+            sender_identity = f"bot:{sender_id}" if sender_id else "bot"
+            message_id = ""
+            timestamp = time.time()
+            content_type = "text"
+            reply_to = ""
+            raw_json = None
+            digest = sha1_text(f"{platform}|{session_id}|assistant|{turn_id}|{content}")
+        return {
+            "platform": platform,
+            "session_id": session_id,
+            "session_type": "group" if is_group else "private",
+            "group_id": group_id,
+            "message_id": message_id,
+            "turn_id": turn_id,
+            "role": role,
+            "persona_id": persona_id,
+            "sender_id": sender_id,
+            "sender_name": sender_name,
+            "sender_identity": sender_identity,
+            "content": content,
+            "content_type": content_type,
+            "reply_to": reply_to,
+            "timestamp": timestamp,
+            "captured_at": time.time(),
+            "raw_json": raw_json,
+            "dedup_hash": digest,
+        }
+
+    async def _writer_loop(self) -> None:
+        while not self._terminating or not self._capture_queue.empty():
+            first = await self._capture_queue.get()
+            batch = [first]
+            try:
+                batch_size = max(1, int(cfg(self.config, "capture.batch_size", 50)))
+            except (TypeError, ValueError):
+                batch_size = 50
+            try:
+                flush_ms = max(50, int(cfg(self.config, "capture.flush_interval_ms", 500)))
+            except (TypeError, ValueError):
+                flush_ms = 500
+            deadline = time.monotonic() + flush_ms / 1000.0
+            while len(batch) < batch_size:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                try:
+                    item = await asyncio.wait_for(self._capture_queue.get(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    break
+                batch.append(item)
+            try:
+                await self._process_batch(batch)
+            except Exception as exc:
+                logger.error(f"[LivingArchive] batch write failed: {exc}", exc_info=True)
+            finally:
+                for _ in batch:
+                    self._capture_queue.task_done()
+
+    async def _process_batch(self, batch: list[dict[str, Any]]) -> None:
+        inserted = await self.store.insert_messages(batch)
+        if not inserted:
+            return
+        sessions = {row["session_id"] for row in batch}
+        window_size, overlap = self._window_settings()
+        try:
+            max_chars = max(200, int(cfg(self.config, "embedding.max_chars", 2000)))
+        except (TypeError, ValueError):
+            max_chars = 2000
+        try:
+            created = await self.store.build_windows(
+                sessions,
+                window_size=window_size,
+                overlap=overlap,
+                max_chars=max_chars,
+            )
+            if created:
+                self.embedding.kick()
+                self.search.invalidate_vectors()
+        except Exception as exc:
+            logger.warning(f"[LivingArchive] window build failed: {exc}")
+
+    async def _partial_loop(self) -> None:
+        while not self._terminating:
+            await asyncio.sleep(30)
+            try:
+                window_size, overlap = self._window_settings()
+                created = await self.store.flush_partial_windows(
+                    idle_seconds=int(cfg(self.config, "capture.window_idle_seconds", 120)),
+                    window_size=window_size,
+                    overlap=overlap,
+                    max_chars=max(200, int(cfg(self.config, "embedding.max_chars", 2000))),
+                )
+                if created:
+                    self.embedding.kick()
+                    self.search.invalidate_vectors()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(f"[LivingArchive] partial window flush failed: {exc}")
+
+    # ------------------------------------------------------------------ hooks
+    @filter.custom_filter(ArchiveCaptureFilter, False)
+    async def handle_passive_capture(self, event: AstrMessageEvent):
+        """[Passive Filter Hook] Side-effect capture; filter always returns False."""
+        return
+
+    @filter.on_llm_request()
+    async def handle_capture_request(self, event: AstrMessageEvent, req: ProviderRequest):
+        self._schedule_capture(event, role="user")
+
+    @filter.on_llm_response()
+    async def handle_capture_response(self, event: AstrMessageEvent, resp: LLMResponse):
+        if getattr(resp, "is_chunk", False) is True:
+            return
+        role = str(getattr(resp, "role", "") or "")
+        tools = list(getattr(resp, "tools_call_name", None) or [])
+        if role == "assistant" and not tools:
+            self._schedule_capture(event, role="assistant", resp=resp)
+            return
+        if as_bool(cfg(self.config, "capture.include_tool_messages", False), False):
+            if tools or role == "tool":
+                self._schedule_capture(event, role="tool", resp=resp)
+
+    # ------------------------------------------------------------------ tools
+    def _consume_tool_budget(self, event: AstrMessageEvent) -> bool:
+        try:
+            max_calls = int(cfg(self.config, "search.max_tool_calls_per_turn", 3))
+        except (TypeError, ValueError):
+            max_calls = 3
+        if max_calls <= 0:
+            return True
+        try:
+            used = int(event.get_extra("archive_tool_calls", 0) or 0)
+        except Exception:
+            used = 0
+        if used >= max_calls:
+            return False
+        try:
+            event.set_extra("archive_tool_calls", used + 1)
+        except Exception:
+            pass
+        return True
+
+    def _bounded_payload(self, response: Any) -> dict[str, Any]:
+        max_chars = max(300, int(cfg(self.config, "search.max_chars", 1500)))
+        results: list[dict[str, Any]] = []
+        for item in (response.results or [])[:10]:
+            context = []
+            for ctx in (item.get("context") or [])[:6]:
+                context.append(
+                    {
+                        "message_id": ctx.get("message_id"),
+                        "timestamp": ctx.get("timestamp"),
+                        "sender": ctx.get("sender"),
+                        "content": truncate(str(ctx.get("content") or ""), 300),
+                    }
+                )
+            results.append(
+                {
+                    "message_id": item.get("message_id"),
+                    "session_id": item.get("session_id"),
+                    "timestamp": item.get("timestamp"),
+                    "sender": item.get("sender"),
+                    "content": truncate(str(item.get("content") or ""), 500),
+                    "context": context,
+                }
+            )
+        return {
+            "ok": not bool(response.error),
+            "scope": response.scope,
+            "cross_session": response.cross_session,
+            "count": response.count,
+            "results": results,
+            "text": truncate(response.text or "", max_chars),
+        }
+
+    async def tool_search(
+        self,
+        event: AstrMessageEvent,
+        query: str,
+        *,
+        limit: int = 5,
+        sender: str = "",
+        after: str = "",
+        before: str = "",
+        context: int = 2,
+    ) -> str:
+        if not self._consume_tool_budget(event):
+            return json.dumps(
+                {"ok": False, "error": "tool call budget exceeded for this turn", "count": 0, "results": []},
+                ensure_ascii=False,
+            )
+        started = time.perf_counter()
+        policy = self.policy.get()
+        session_id = str(getattr(event, "unified_msg_origin", "") or "")
+        viewer = ""
+        try:
+            viewer = policy.identity(
+                str(event.get_platform_name() or ""),
+                str(event.get_sender_id() or ""),
+                str(event.get_sender_name() or ""),
+            )
+        except Exception:
+            pass
+        try:
+            cache_seconds = max(0, int(cfg(self.config, "search.cache_seconds", 30)))
+        except (TypeError, ValueError):
+            cache_seconds = 30
+        cache_key = sha1_text(
+            json.dumps(
+                [session_id, viewer, query, limit, sender, after, before, context, policy.mode],
+                ensure_ascii=False,
+            )
+        )
+        if cache_seconds > 0:
+            cached = self._tool_cache.get(cache_key)
+            if cached and time.time() - cached[0] < cache_seconds:
+                await self.store.audit(
+                    viewer_identity=viewer,
+                    current_session=session_id,
+                    scope_mode=policy.mode,
+                    cross_session=cached[3],
+                    query_hash=sha1_text(query),
+                    query_text=query if as_bool(cfg(self.config, "access.log_query_text", False), False) else "",
+                    result_count=cached[2],
+                    latency_ms=(time.perf_counter() - started) * 1000.0,
+                    error="",
+                )
+                return cached[1]
+        error = ""
+        response = None
+        try:
+            response = await self.search.search(
+                event,
+                query,
+                limit=limit,
+                sender=sender,
+                after=after,
+                before=before,
+                context_messages=context,
+            )
+            error = response.error
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+            logger.warning(f"[LivingArchive] tool search failed: {exc}")
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        try:
+            await self.store.audit(
+                viewer_identity=viewer,
+                current_session=session_id,
+                scope_mode=policy.mode,
+                cross_session=bool(response.cross_session) if response else False,
+                query_hash=sha1_text(query),
+                query_text=query if as_bool(cfg(self.config, "access.log_query_text", False), False) else "",
+                result_count=response.count if response else 0,
+                latency_ms=latency_ms,
+                error=error,
+            )
+        except Exception:
+            pass
+        if response is None:
+            return json.dumps(
+                {"ok": False, "error": error or "search failed", "count": 0, "results": []},
+                ensure_ascii=False,
+            )
+        payload = self._bounded_payload(response)
+        if response.error:
+            payload["error"] = response.error
+        encoded = json.dumps(payload, ensure_ascii=False, default=str)
+        if cache_seconds > 0 and not response.error and response.count > 0:
+            if len(self._tool_cache) >= 128:
+                try:
+                    self._tool_cache.pop(next(iter(self._tool_cache)))
+                except (StopIteration, KeyError):
+                    pass
+            self._tool_cache[cache_key] = (
+                time.time(),
+                encoded,
+                response.count,
+                response.cross_session,
+            )
+        return encoded
+
+    async def tool_read(
+        self,
+        event: AstrMessageEvent,
+        message_id: int,
+        *,
+        before: int = 2,
+        after: int = 2,
+    ) -> str:
+        if not self._consume_tool_budget(event):
+            return json.dumps(
+                {"ok": False, "error": "tool call budget exceeded for this turn", "count": 0, "results": []},
+                ensure_ascii=False,
+            )
+        started = time.perf_counter()
+        policy = self.policy.get()
+        session_id = str(getattr(event, "unified_msg_origin", "") or "")
+        viewer = ""
+        try:
+            viewer = policy.identity(
+                str(event.get_platform_name() or ""),
+                str(event.get_sender_id() or ""),
+                str(event.get_sender_name() or ""),
+            )
+        except Exception:
+            pass
+        response = None
+        error = ""
+        try:
+            response = await self.search.read(event, int(message_id), before=before, after=after)
+            error = response.error
+        except Exception as exc:
+            error = f"{type(exc).__name__}: {exc}"
+        latency_ms = (time.perf_counter() - started) * 1000.0
+        try:
+            await self.store.audit(
+                viewer_identity=viewer,
+                current_session=session_id,
+                scope_mode=policy.mode,
+                cross_session=bool(response.cross_session) if response else False,
+                query_hash=f"read:{message_id}",
+                query_text="" if not as_bool(cfg(self.config, "access.log_query_text", False), False) else f"read:{message_id}",
+                result_count=response.count if response else 0,
+                latency_ms=latency_ms,
+                error=error,
+            )
+        except Exception:
+            pass
+        if response is None:
+            return json.dumps({"ok": False, "error": error or "read failed"}, ensure_ascii=False)
+        payload = self._bounded_payload(response)
+        if response.error:
+            payload["error"] = response.error
+        return json.dumps(payload, ensure_ascii=False, default=str)
+
+    async def tool_verify(self, event: AstrMessageEvent, memory_id: int) -> str:
+        if not self._consume_tool_budget(event):
+            return json.dumps(
+                {"ok": False, "error": "tool call budget exceeded for this turn"},
+                ensure_ascii=False,
+            )
+        admin_only = as_bool(cfg(self.config, "access.verify_tool_admin_only", True), True)
+        if admin_only:
+            try:
+                is_admin = bool(event.is_admin())
+            except Exception:
+                is_admin = False
+            if not is_admin:
+                return json.dumps(
+                    {"ok": False, "error": "verify_archive_memory is admin-only"},
+                    ensure_ascii=False,
+                )
+        if not self.lm_bridge.available:
+            return json.dumps(
+                {"ok": False, "error": "LivingMemory database not found"},
+                ensure_ascii=False,
+            )
+        try:
+            result = await asyncio.to_thread(self.lm_bridge.verify, int(memory_id), self.db_path)
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                ensure_ascii=False,
+            )
+        if not result.get("ok"):
+            return json.dumps(result, ensure_ascii=False, default=str)
+        return json.dumps(
+            {
+                "ok": True,
+                "memory_id": result["memory_id"],
+                "created_at": result.get("created_at"),
+                "session_id": result.get("session_id"),
+                "summary": result.get("summary"),
+                "key_facts": result.get("key_facts") or [],
+                "fact_hits": result.get("fact_hits", 0),
+                "fact_total": result.get("fact_total", 0),
+                "source_count": result.get("source_count", 0),
+                "archive_count": result.get("archive_count", 0),
+                "source": (result.get("source") or [])[:12],
+                "archive": (result.get("archive") or [])[:12],
+            },
+            ensure_ascii=False,
+            default=str,
+        )
+
+    # ------------------------------------------------------------------ commands
+    @filter.command_group("archive")
+    def archive(self):
+        """LivingArchive raw-record management"""
+        pass
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("stats")
+    async def archive_stats(self, event: AstrMessageEvent) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        meta = await self.store.session_meta()
+        policy = self.policy.get()
+        session_counts = await self.store.session_message_counts()
+        blocked_rows = sum(
+            item["count"]
+            for item in session_counts
+            if policy.is_blacklisted(item["session_id"], item["group_id"])
+        )
+        size_mb = meta["db_bytes"] / 1024 / 1024
+        maintenance = self.maintenance.stats()
+        last_backup = maintenance.get("last_backup_at") or 0
+        last_backup_text = (
+            time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last_backup)))
+            if last_backup
+            else "未备份"
+        )
+        yield event.plain_result(
+            "LivingArchive 状态\n"
+            f"模式: {policy.mode}（跟随 LivingMemory）\n"
+            f"黑名单: {len(policy.blacklist)} 个会话 / 命中 {blocked_rows} 行\n"
+            f"消息: {meta['messages']} 条 / 会话: {meta['sessions']} 个\n"
+            f"窗口: {meta['windows']}（已 embedding {meta['windows_done']}，待处理 {meta['windows_pending']}）\n"
+            f"DB: {size_mb:.1f} MB\n"
+            f"保留: {maintenance.get('retention_days')} 天 / 备份保留: {maintenance.get('backup_keep_days')} 天\n"
+            f"最近备份: {last_backup_text}\n"
+            f"Embedding: {self.embedding.model or '未就绪'} (dim={self.embedding.dim or '?'})"
+        )
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("check-blacklist")
+    async def archive_check_blacklist(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        policy = self.policy.get()
+        session_counts = await self.store.session_message_counts()
+        lines = [f"黑名单检查（{len(policy.blacklist)} 项）"]
+        total = 0
+        for entry in policy.blacklist:
+            matched = [
+                item
+                for item in session_counts
+                if is_blacklisted((entry,), item["session_id"], item["group_id"])
+            ]
+            rows = sum(item["count"] for item in matched)
+            total += rows
+            suffix = " ✅ 0 行" if rows == 0 else " ⚠️ 有行，请检查"
+            lines.append(f"- {entry}: {rows} 行{suffix}")
+            for item in matched[:3]:
+                lines.append(f"    {item['session_id']} ({item['count']} 行)")
+        lines.append(f"合计命中: {total} 行")
+        if total == 0:
+            lines.append("结论：黑名单会话没有写入任何归档数据。")
+        else:
+            lines.append("结论：检测到黑名单数据；检索仍会排除，但需要确认是否历史数据。")
+        yield event.plain_result("\n".join(lines))
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("verify")
+    async def archive_verify(
+        self, event: AstrMessageEvent, memory_id: int
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        if not self.lm_bridge.available:
+            yield event.plain_result("未找到 LivingMemory 数据库，无法核对")
+            return
+        try:
+            result = await asyncio.to_thread(
+                self.lm_bridge.verify, int(memory_id), self.db_path
+            )
+        except Exception as exc:
+            yield event.plain_result(f"核对失败：{type(exc).__name__}: {exc}")
+            return
+        if not result.get("ok"):
+            yield event.plain_result(f"未找到记忆 #{memory_id}")
+            return
+        lines = [
+            f"记忆 #{result['memory_id']}（{result.get('created_at', '')}）",
+            f"摘要: {str(result.get('summary') or '')[:500]}",
+            f"关键事实: {'；'.join(result.get('key_facts') or [])[:500]}",
+            f"源窗口: {result.get('source_count')} 条，归档匹配: {result.get('archive_count')} 条，"
+            f"事实命中: {result.get('fact_hits')}/{result.get('fact_total')}",
+        ]
+        for item in (result.get("source") or [])[:6]:
+            lines.append(f"[LM] {item.get('sender_name') or item.get('role')}: {str(item.get('content') or '')[:180]}")
+        for item in (result.get("archive") or [])[:6]:
+            lines.append(f"[Archive] {item.get('sender_name') or item.get('role')}: {str(item.get('content') or '')[:180]}")
+        yield event.plain_result("\n".join(lines))
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("search")
+    async def archive_search(
+        self, event: AstrMessageEvent, query: str, k: int = 5
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        response = await self.search.search(event, query, limit=k)
+        yield event.plain_result(response.text or f"没有找到原文：{response.error}")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("get")
+    async def archive_get(
+        self, event: AstrMessageEvent, message_id: int, before: int = 2, after: int = 2
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        response = await self.search.read(event, message_id, before=before, after=after)
+        yield event.plain_result(response.text or f"读取失败：{response.error}")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("rebuild-embeddings")
+    async def archive_rebuild_embeddings(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        await self.store.reset_embeddings()
+        self.embedding.kick()
+        self.search.invalidate_vectors()
+        yield event.plain_result("已重置窗口 embedding 状态，后台会重新生成。")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("rebuild-windows")
+    async def archive_rebuild_windows(
+        self, event: AstrMessageEvent, session_id: str = ""
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        if session_id:
+            sessions = [session_id]
+        else:
+            sessions = [
+                item["session_id"]
+                for item in await self.store.session_message_counts()
+            ]
+        try:
+            window_size, overlap = self._window_settings()
+            created = await self.store.rebuild_windows(
+                sessions,
+                window_size=window_size,
+                overlap=overlap,
+                max_chars=max(200, int(cfg(self.config, "embedding.max_chars", 2000))),
+            )
+            self.embedding.kick()
+            self.search.invalidate_vectors()
+            yield event.plain_result(
+                f"已为 {len(sessions)} 个会话重建 {len(created)} 个窗口，后台会重新 embedding。"
+            )
+        except Exception as exc:
+            yield event.plain_result(f"重建窗口失败：{type(exc).__name__}: {exc}")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("compact")
+    async def archive_compact(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        try:
+            result = await self.store.compact()
+            before = int(result.get("before_bytes", 0)) / 1024 / 1024
+            after = int(result.get("after_bytes", 0)) / 1024 / 1024
+            yield event.plain_result(
+                f"数据库压缩完成：{before:.2f} MB → {after:.2f} MB"
+            )
+        except Exception as exc:
+            yield event.plain_result(f"压缩失败：{type(exc).__name__}: {exc}")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("backup")
+    async def archive_backup(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        result = await self.maintenance.backup_now(trigger="manual")
+        if result.get("ok"):
+            size = int(result.get("size_bytes", 0)) / 1024 / 1024
+            yield event.plain_result(
+                f"备份完成：{result.get('path')}\n"
+                f"大小 {size:.1f} MB，清理旧备份 {result.get('pruned', 0)} 个"
+            )
+        else:
+            yield event.plain_result(f"备份失败：{result.get('error') or result.get('reason')}")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("prune")
+    async def archive_prune(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        result = await self.maintenance.prune_now(trigger="manual")
+        if result.get("ok"):
+            yield event.plain_result(
+                f"清理完成：删除 {result.get('deleted', 0)} 条超过 "
+                f"{result.get('retention_days')} 天的原文；窗口已重建。"
+            )
+        else:
+            yield event.plain_result(f"未清理：{result.get('reason') or result.get('error')}")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("import")
+    async def archive_import(
+        self,
+        event: AstrMessageEvent,
+        path: str,
+        group_id: str = "",
+        limit: int = 0,
+        action: str = "dry-run",
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        apply = str(action).strip().lower() in ("apply", "true", "1", "yes")
+        try:
+            result = await import_journal(
+                self.store,
+                path,
+                group_id=group_id,
+                blacklist=self.policy.blacklist(),
+                limit=max(0, int(limit)),
+                apply=apply,
+            )
+        except Exception as exc:
+            yield event.plain_result(f"导入失败：{type(exc).__name__}: {exc}")
+            return
+        if not result.get("ok"):
+            yield event.plain_result(f"未导入：{result.get('reason')}")
+            return
+        yield event.plain_result(
+            f"journal 导入{'执行' if apply else '预检'}完成\n"
+            f"会话: {result.get('session_id')}\n"
+            f"扫描: {result.get('scanned')}，写入: {result.get('imported')}，跳过: {result.get('skipped')}\n"
+            + ("窗口未自动重建；需要语义检索时再执行 /archive rebuild-windows（如已实现）。"
+               if apply else "这是预检，未写入；加 apply 参数才真正导入。")
+        )

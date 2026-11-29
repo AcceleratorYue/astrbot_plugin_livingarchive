@@ -1,0 +1,250 @@
+"""Text helpers: message extraction, CJK FTS tokenization, formatting."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import time
+from datetime import datetime
+from typing import Any
+
+CJK = r"\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+_CJK_RUN = re.compile(f"[{CJK}]+")
+_WORD_RUN = re.compile(r"[A-Za-z0-9_@#./:%+\-]+")
+_TOKEN_RUN = re.compile(rf"[{CJK}]+|[A-Za-z0-9_@#./:%+\-]+")
+
+
+def fts_tokens(text: str) -> list[str]:
+    """Tokenize text for FTS5: CJK bigrams + ASCII words.
+
+    FTS5's unicode61 tokenizer treats a whole CJK phrase as one token, which
+    makes short Chinese queries useless. We pre-tokenize CJK runs into
+    overlapping bigrams (and keep single-char runs) while preserving ASCII
+    words. The query builder emits the same token shape.
+    """
+    if not text:
+        return []
+    result: list[str] = []
+    for run in _TOKEN_RUN.findall(str(text)):
+        if _CJK_RUN.fullmatch(run):
+            if len(run) == 1:
+                result.append(run)
+            else:
+                result.extend(run[i : i + 2] for i in range(len(run) - 1))
+        else:
+            lowered = run.lower()
+            if lowered:
+                result.append(lowered)
+    # Deduplicate but keep order
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for token in result:
+        if token not in seen:
+            seen.add(token)
+            ordered.append(token)
+    return ordered
+
+
+def fts_index_text(*parts: str) -> str:
+    tokens: list[str] = []
+    for part in parts:
+        tokens.extend(fts_tokens(part or ""))
+    return " ".join(tokens)
+
+
+def fts_match_query(query: str) -> str:
+    tokens = fts_tokens(query)
+    if not tokens:
+        return ""
+    # Quote each token so FTS5 operators in user text cannot break the query.
+    quoted = ['"' + token.replace('"', '""') + '"' for token in tokens]
+    return " OR ".join(quoted)
+
+
+def escape_like(value: str) -> str:
+    return (
+        (value or "")
+        .replace("\\", "\\\\")
+        .replace("%", "\\%")
+        .replace("_", "\\_")
+    )
+
+
+def sha1_text(value: str) -> str:
+    return hashlib.sha1(value.encode("utf-8", "replace")).hexdigest()
+
+
+def dedup_hash(
+    platform: str,
+    session_id: str,
+    role: str,
+    message_id: str,
+    timestamp: float,
+    content: str,
+    sender_id: str = "",
+) -> str:
+    if message_id:
+        raw = f"{platform}|{session_id}|{role}|{message_id}"
+    else:
+        raw = f"{platform}|{session_id}|{role}|{timestamp:.3f}|{sender_id}|{content}"
+    return sha1_text(raw)
+
+
+def safe_timestamp(value: Any) -> float:
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return time.time()
+    if not math.isfinite(ts) or ts <= 0:
+        return time.time()
+    if ts > time.time() + 300:
+        return time.time()
+    return ts
+
+
+def format_ts(ts: float) -> str:
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return "未知时间"
+
+
+def truncate(text: str, max_chars: int) -> str:
+    text = str(text or "")
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    return text[: max(0, max_chars - 1)].rstrip() + "…"
+
+
+def json_default(value: Any) -> Any:
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    if isinstance(value, (list, tuple, set)):
+        return [json_default(item) for item in value]
+    if isinstance(value, dict):
+        return {str(k): json_default(v) for k, v in value.items()}
+    return str(value)
+
+
+def dump_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, default=json_default)
+
+
+def _media_ref(component: Any, *attrs: str) -> str:
+    """Return a short URL/path reference without embedding media bytes."""
+    for attr in attrs:
+        value = getattr(component, attr, None)
+        if not value:
+            continue
+        text = str(value).strip()
+        if not text or text.startswith("base64://") or len(text) > 500:
+            continue
+        return truncate(text, 300)
+    return ""
+
+
+async def extract_message_content(event: Any) -> str:
+    """Extract text and media placeholders from an AstrBot message event."""
+    try:
+        from astrbot.core.message.components import (  # type: ignore
+            At,
+            AtAll,
+            Face,
+            File,
+            Forward,
+            Image,
+            Plain,
+            Record,
+            Reply,
+            Video,
+        )
+    except Exception:
+        return str(getattr(event, "message_str", "") or "").strip()
+
+    parts: list[str] = []
+    for component in event.get_messages():
+        if isinstance(component, Plain):
+            text = (component.text or "").strip()
+            if text:
+                parts.append(text)
+        elif isinstance(component, Image):
+            ref = _media_ref(component, "url", "path", "file")
+            parts.append(f"[图片: {ref}]" if ref else "[图片]")
+        elif isinstance(component, Record):
+            ref = _media_ref(component, "url", "path", "file")
+            caption = str(getattr(component, "text", "") or "").strip()
+            label = f"[语音: {ref}]" if ref else "[语音]"
+            parts.append(f"{label} {caption}".strip())
+        elif isinstance(component, Video):
+            ref = _media_ref(component, "url", "path", "file")
+            parts.append(f"[视频: {ref}]" if ref else "[视频]")
+        elif isinstance(component, File):
+            name = getattr(component, "name", "未知文件")
+            ref = _media_ref(component, "url", "file_")
+            parts.append(f"[文件: {name}{' ' + ref if ref else ''}]")
+        elif isinstance(component, Face):
+            parts.append(f"[表情:{getattr(component, 'id', '')}]")
+        elif isinstance(component, At):
+            if isinstance(component, AtAll):
+                parts.append("[At:全体成员]")
+            else:
+                parts.append(f"[At:{getattr(component, 'qq', '')}]")
+        elif isinstance(component, Forward):
+            forward_id = str(getattr(component, "id", "") or "")
+            parts.append(f"[转发: {forward_id}]" if forward_id else "[转发消息]")
+        elif isinstance(component, Reply):
+            quoted = getattr(component, "message_str", "") or ""
+            if quoted:
+                parts.append(f"[引用: {quoted[:30]}]")
+            else:
+                parts.append("[引用消息]")
+    text = " ".join(parts).strip()
+    if text:
+        return text
+    raw = getattr(event, "message_str", "") or ""
+    return str(raw).strip()
+
+
+def reply_target(event: Any) -> str:
+    try:
+        from astrbot.core.message.components import Reply  # type: ignore
+    except Exception:
+        return ""
+    for component in event.get_messages():
+        if isinstance(component, Reply):
+            return str(getattr(component, "id", "") or "")
+    return ""
+
+
+def component_type(event: Any) -> str:
+    try:
+        from astrbot.core.message.components import (  # type: ignore
+            File,
+            Image,
+            Plain,
+            Record,
+            Video,
+        )
+    except Exception:
+        return "text"
+    types: list[str] = []
+    for component in event.get_messages():
+        if isinstance(component, Plain):
+            types.append("text")
+        elif isinstance(component, Image):
+            types.append("image")
+        elif isinstance(component, Record):
+            types.append("voice")
+        elif isinstance(component, Video):
+            types.append("video")
+        elif isinstance(component, File):
+            types.append("file")
+    if not types:
+        return "unknown"
+    if all(item == "text" for item in types):
+        return "text"
+    return "+".join(sorted(set(types)))

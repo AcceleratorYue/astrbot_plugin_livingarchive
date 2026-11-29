@@ -1,0 +1,22 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# AstrBot per-plugin runtime data (never commit archive DBs or configs)
+data/
+backups/
+*.db
+*.db-wal
+*.db-shm
+
+# Local test/build artifacts
+.pytest_cache/
+dist/
+build/
+*.zip
+*.log
+.env
+.env.*

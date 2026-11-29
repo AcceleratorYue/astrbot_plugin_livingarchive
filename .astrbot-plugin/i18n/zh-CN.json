@@ -1,0 +1,19 @@
+{
+  "metadata": {
+    "display_name": "LivingArchive 原文档案",
+    "short_desc": "持久化全量聊天原文，按需检索原始记录",
+    "desc": "为 LivingMemory 提供原文证据层：全量聊天记录持久化、BM25 + 窗口 embedding 混合检索、按会话/用户/全局作用域返回原始消息。"
+  },
+  "pages": {
+    "原文档案": {
+      "title": "原文档案",
+      "description": "按会话、发送者、时间检索聊天原文；不经过摘要。"
+    }
+  },
+  "views": {
+    "原文档案": {
+      "title": "原文档案",
+      "description": "按会话、发送者、时间检索聊天原文；不经过摘要。"
+    }
+  }
+}

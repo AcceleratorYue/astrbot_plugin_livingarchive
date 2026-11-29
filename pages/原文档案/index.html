@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <title>LivingArchive 原文档案</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div>
+        <h1>LivingArchive 原文档案</h1>
+        <p class="subtitle">按会话、发送者、时间检索聊天原文；不经过摘要。</p>
+      </div>
+      <div class="top-actions">
+        <button id="btn-backup" class="btn" type="button">立即备份</button>
+        <button id="btn-compact" class="btn" type="button">压缩数据库</button>
+        <button id="btn-prune" class="btn danger" type="button">按保留期清理</button>
+      </div>
+    </header>
+
+    <section class="stats" id="stats"></section>
+    <p class="hint">保留期在插件配置 <code>storage.retention_days</code> 设置（0 = 永久）；备份保留 <code>storage.backup_keep_days</code> 天。</p>
+    <div class="settings-bar">
+      <label>保留天数 <input id="s-retention" type="number" min="0" max="36500" step="1" /></label>
+      <label>备份保留天数 <input id="s-backup-keep" type="number" min="1" max="3650" step="1" /></label>
+      <label>维护小时 <input id="s-maintenance-hour" type="number" min="-1" max="23" step="1" title="-1 表示任意小时" /></label>
+      <label>审计保留天数 <input id="s-audit-keep" type="number" min="0" max="3650" step="1" title="0 = 永久" /></label>
+      <label>消息上限 <input id="s-max-messages" type="number" min="0" step="1" title="0 = 不限制" /></label>
+      <label>DB 上限 MB <input id="s-max-db-mb" type="number" min="0" step="1" title="0 = 不限制" /></label>
+      <label class="check"><input id="s-auto-compact" type="checkbox" /> 低峰自动 VACUUM</label>
+      <label class="check"><input id="s-backup-enabled" type="checkbox" /> 自动备份</label>
+      <button id="btn-save-settings" class="btn" type="button">保存设置</button>
+      <span id="settings-status" class="status"></span>
+      <label>恢复备份 <select id="s-restore"><option value="">选择备份…</option></select></label>
+      <button id="btn-restore" class="btn danger" type="button">恢复</button>
+    </div>
+
+    <details class="panel recall-panel">
+      <summary>检索测试（BM25 + 向量）</summary>
+      <div class="recall-row">
+        <input id="r-query" type="text" placeholder="输入查询；会话取下方筛选器的选择" />
+        <button id="btn-recall" class="btn primary" type="button">测试</button>
+        <span id="r-status" class="status"></span>
+      </div>
+      <pre id="r-output" class="recall-output"></pre>
+    </details>
+
+    <details class="panel recall-panel">
+      <summary>记忆核对（LivingMemory → 原文）</summary>
+      <div class="recall-row">
+        <input id="v-memory" type="number" placeholder="LivingMemory 记忆 ID" />
+        <button id="btn-verify" class="btn primary" type="button">核对</button>
+        <span id="v-status" class="status"></span>
+      </div>
+      <pre id="v-output" class="recall-output"></pre>
+    </details>
+
+    <section class="panel">
+      <div class="filters">
+        <label>会话
+          <select id="f-session"><option value="">全部会话</option></select>
+        </label>
+        <label>发送者
+          <input id="f-sender" type="text" placeholder="昵称 / QQ 号" />
+        </label>
+        <label>关键词
+          <input id="f-query" type="text" placeholder="原话 / 人名 / 关键词" />
+        </label>
+        <label>开始日期
+          <input id="f-start" type="date" />
+        </label>
+        <label>结束日期
+          <input id="f-end" type="date" />
+        </label>
+        <label>每页
+          <select id="f-limit">
+            <option value="20">20</option>
+            <option value="30" selected>30</option>
+            <option value="50">50</option>
+            <option value="100">100</option>
+          </select>
+        </label>
+        <div class="filter-actions">
+          <button id="btn-search" class="btn primary" type="button">搜索</button>
+          <button id="btn-reset" class="btn" type="button">重置</button>
+          <button id="btn-export-json" class="btn" type="button">导出 JSON</button>
+          <button id="btn-export-csv" class="btn" type="button">导出 CSV</button>
+        </div>
+      </div>
+      <div id="status" class="status" role="status"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th class="col-time">时间</th>
+              <th class="col-session">会话</th>
+              <th class="col-sender">发送者</th>
+              <th class="col-role">角色</th>
+              <th>原文</th>
+            </tr>
+          </thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div class="pager">
+        <button id="btn-prev" class="btn" type="button">上一页</button>
+        <span id="page-info">0 / 0</span>
+        <button id="btn-next" class="btn" type="button">下一页</button>
+      </div>
+    </section>
+
+    <details class="panel audit-panel">
+      <summary>工具审计（谁在什么范围查了原文）</summary>
+      <div class="audit-actions">
+        <button id="btn-audit" class="btn" type="button">刷新审计</button>
+        <input id="a-viewer" type="text" placeholder="调用者" />
+        <input id="a-session" type="text" placeholder="会话" />
+        <label class="check"><input id="a-error" type="checkbox" /> 仅错误</label>
+        <button id="btn-audit-prev" class="btn" type="button">上一页</button>
+        <button id="btn-audit-next" class="btn" type="button">下一页</button>
+        <button id="btn-audit-export" class="btn" type="button">导出 CSV</button>
+        <span id="audit-status" class="status"></span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>时间</th><th>调用者</th><th>会话</th><th>范围</th><th>跨会话</th><th>结果</th><th>耗时</th><th>错误</th></tr>
+          </thead>
+          <tbody id="audit-rows"></tbody>
+        </table>
+      </div>
+    </details>
+
+    <dialog id="detail">
+      <div class="dialog-head">
+        <h2>原文上下文</h2>
+        <button id="btn-close" class="btn" type="button">关闭</button>
+      </div>
+      <div id="detail-meta" class="detail-meta"></div>
+      <div id="detail-body" class="detail-body"></div>
+    </dialog>
+
+    <script src="./app.js"></script>
+  </body>
+</html>
