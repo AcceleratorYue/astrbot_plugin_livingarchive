@@ -1,0 +1,124 @@
+# LivingArchive
+
+LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory) 的**配套原文证据层**：持久化全量聊天记录，按需返回原始消息，而不是摘要记忆。
+
+## 与 LivingMemory 的关系
+
+- **不是 fork，也不是 LivingMemory 的替代品**。LivingMemory 负责记忆抽取、摘要、检索与注入；LivingArchive 只负责保存原始聊天记录，并在需要时提供原文证据。
+- **配套关系**：安装 LivingMemory 后，Archive 会跟随其 `memory_scope_mode`、群聊黑名单、隔离会话和人格过滤配置；也可单独安装，此时按自身默认作用域工作。
+- **只读 LivingMemory 数据**：`/archive verify` 和 Dashboard「记忆核对」只读取 LivingMemory 的 `documents` / `conversations.db`，用于核对记忆来源；Archive 不会写回、修改或删除 LivingMemory 的记忆。
+- **原文与摘要分离**：Archive 不生成摘要、不做记忆衰减/合并；LLM 默认只拿 LivingMemory 的记忆，只有显式调用 `search_chat_archive` / `read_chat_archive` / `verify_archive_memory` 时才读取 Archive 原文。
+- 两个项目可以独立升级；Archive 对 LivingMemory 的依赖仅限于公开配置和只读数据库结构，详见 `core/access.py`、`core/lm_bridge.py`。
+
+## 它做什么
+
+- 捕获所有会话的文本消息（群聊中 bot 未被 @ 也记录；图片/语音只记占位符与元数据）；
+- 跟随 LivingMemory 的群聊黑名单：命中的会话不写入、不建窗口、不 embedding；历史数据保留但所有检索都排除；
+- 跟随 LivingMemory 的 `memory_scope_mode`：
+  - `session`：只查当前会话；
+  - `user`：跨会话时只返回当前用户本人与 bot 的消息；
+  - `global`：所有非黑名单会话；
+- 中文 FTS5（二字组）+ 窗口级 embedding，BM25 + 向量 RRF 融合；
+- 提供三个 LLM 工具：`search_chat_archive`、`read_chat_archive`、`verify_archive_memory`，按需调用，不自动注入；
+- 审计每次工具调用的作用域、结果条数与耗时（默认不记录查询原文）。
+
+## 不做什么
+
+- 不生成摘要、不做记忆衰减/归档/合并（这些仍由 LivingMemory 负责）；
+- 不替代现有 `record_group_chat*.py` 记录器；Archive 从安装后实时捕获，旧历史仍在原记录器中；
+- 不自动把原文塞进每轮上下文。
+
+## 配置
+
+使用 AstrBot 插件配置页，主要项：
+
+- `capture.follow_livingmemory_blacklist`：默认 `true`
+- `capture.window_size` / `window_overlap`：窗口切分，默认 8 / 2
+- `embedding.provider_id`：留空使用 AstrBot 第一个 Embedding Provider
+- `search.top_k`：默认 5
+- `search.vector_candidates`：候选数
+- `search.rrf_k` / `bm25_weight` / `exact_weight` / `vector_weight`：RRF 融合参数
+- `search.time_decay_days`：时间衰减半衰期，0 关闭
+- `search.sender_boost`：查询中出现发送者昵称/ID 时的加成
+- `search.mmr_lambda`：MMR 多样性，1.0 关闭
+- `search.aggregate_enabled` / `aggregate_similarity` / `aggregate_window_hours`：多人重复内容的聚合
+- `search.context_before` / `context_after`：命中后附带的原文条数，默认 2 / 2
+- `access.follow_livingmemory_scope`：默认 `true`
+- `access.log_query_text`：默认 `false`（只记录 query hash）
+- `livingmemory.data_dir`：留空自动使用同级 `plugin_data/astrbot_plugin_livingmemory`
+- `storage.retention_days` / `max_messages` / `max_db_mb`：按天数、消息数、数据库大小限制，0 为不限制
+- `storage.audit_keep_days`：工具审计保留天数，默认 30，0 永久
+- `storage.auto_compact`：低峰自动 VACUUM，默认开启
+
+数据库默认位置：`data/plugin_data/astrbot_plugin_livingarchive/archive.db`。
+
+## 命令（管理员）
+
+- `/archive stats`：消息/窗口/embedding/DB/备份/保留状态
+- `/archive check-blacklist`：逐项检查黑名单会话是否 0 行
+- `/archive search <关键词> [k]`：按当前作用域检索原文
+- `/archive verify <memory_id>`：核对 LivingMemory 记忆的源窗口与 Archive 原文
+- `/archive get <message_id> [before] [after]`：展开某条消息的前后文
+- `/archive backup`：立即备份数据库
+- `/archive compact`：VACUUM 压缩数据库
+- `/archive prune`：按 `storage.retention_days` 清理旧原文并重建窗口
+- `/archive import <journal.jsonl> <group_id> [limit] [apply]`：导入旧记录器 journal（默认预检）
+- `/archive rebuild-windows [session_id]`：重建窗口（导入后需要语义检索时用）
+- `/archive rebuild-embeddings`：重置窗口 embedding，后台重建
+
+## Dashboard
+
+插件会注册一个 AstrBot 插件页面 **原文档案**（入口在 Dashboard 的插件页面列表），支持：
+
+- 按会话、发送者、关键词、时间范围筛选；
+- 点击任意消息展开前后 5 条原文上下文；
+- 导出 JSON / CSV；
+- 查看消息、会话、窗口、embedding、DB、黑名单、保留状态；
+- 查看工具调用审计（调用者、会话、作用域、结果数、耗时、错误），支持筛选、翻页和 CSV 导出；
+- 直接编辑保留期、备份保留天数、维护小时、审计保留期、消息/DB 上限与自动备份；
+- 可启用外部 Rerank 精排（`search.rerank_enabled`，需 AstrBot Rerank Provider）；
+- 手动触发备份、恢复所选备份、按保留期清理；
+- 一键 VACUUM 压缩数据库。
+
+## 备份与保留
+
+- 默认每天自动备份到 `data/plugin_data/astrbot_plugin_livingarchive/backups/`；
+- 备份保留 `storage.backup_keep_days` 天（默认 7）；
+- `embedding.mode`：`window`（默认，8 条/窗口）或 `message`（每条消息单独 embedding，成本高；切换后执行 `/archive rebuild-windows`）；
+- `search.ann_enabled`：窗口数达到 `search.ann_min_vectors` 时使用 FAISS HNSW；失败自动回退 numpy；
+- `search.rerank_enabled`：可选外部 Rerank；
+- `storage.retention_days=0` 表示永久保留（默认）；大于 0 时每日自动清理，并在清理前确保有当天的备份；
+- 自动备份/清理默认在 `storage.maintenance_hour`（默认 4 点）执行；`-1` 表示任意小时；
+- 首次启动仍会立即补一次备份，避免新装后没有备份；
+- 支持按消息数/DB 大小兜底清理，并可在低峰自动 VACUUM；
+- 工具审计默认保留 30 天。
+- 手动清理：`/archive prune` 或 Dashboard 的「按保留期清理」按钮。
+
+### 恢复备份
+
+Dashboard「恢复备份」会先自动备份当前库，再覆盖并执行完整性/FTS 回归校验。
+
+离线恢复（先停止 AstrBot）：
+
+```bash
+python scripts/restore_backup.py <backup.db>          # 默认只校验
+python scripts/restore_backup.py <backup.db> --apply  # 覆盖当前 archive.db
+```
+
+恢复前会自动把当前数据库复制为 `archive.db.pre_restore_<时间>`。
+
+## 工具
+
+- `search_chat_archive(query, limit=5, sender="", after="", before="", context_messages=2)`
+- `read_chat_archive(message_id, before=2, after=2)`
+- `verify_archive_memory(memory_id)`：核对 LivingMemory 记忆与原文依据（默认仅管理员）
+
+工具只在模型需要原话/时间/细节时调用，不自动注入。
+
+## 开发测试
+
+```bash
+python tests/smoke_test.py
+```
+
+smoke test 覆盖：中文 FTS、去重、窗口切分、session/user/global 作用域、黑名单、上下文读取。
