@@ -137,6 +137,153 @@ class ArchiveVerifyTool(FunctionTool[AstrAgentContext]):
 
 
 @dataclass
+class ArchiveRangeTool(FunctionTool[AstrAgentContext]):
+    """Read a time range of raw archive messages without keyword search."""
+
+    __pydantic_config__ = {"arbitrary_types_allowed": True}
+
+    plugin: Any = None
+
+    name: str = "read_chat_archive_range"
+    description: str = (
+        "按时间范围读取某一会话的原始聊天记录，不需要关键词。"
+        "适合总结/回顾某天、某小时、某个事件时间段内的聊天。"
+        "比内置 get_group_message_history 更全：不受当前群最近 500 条限制，支持精确时间范围和分页；"
+        "需要统计条数时优先用 archive_chat_stats。"
+    )
+    parameters: dict[str, Any] = field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "会话 UMO；留空使用当前会话。",
+                    "default": "",
+                },
+                "after": {
+                    "type": "string",
+                    "description": "起始时间，ISO 日期/时间或时间戳。",
+                    "default": "",
+                },
+                "before": {
+                    "type": "string",
+                    "description": "结束时间，ISO 日期/时间或时间戳。",
+                    "default": "",
+                },
+                "sender": {
+                    "type": "string",
+                    "description": "可选：按发送者昵称或 ID 过滤。",
+                    "default": "",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "每页条数，默认 50，最大 200。",
+                    "default": 50,
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "分页偏移，默认 0。",
+                    "default": 0,
+                },
+            },
+        }
+    )
+
+    async def call(
+        self,
+        context: ContextWrapper[AstrAgentContext],
+        session_id: str = "",
+        after: str = "",
+        before: str = "",
+        sender: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> ToolExecResult:
+        plugin = self.plugin
+        if plugin is None:
+            return '{"ok":false,"error":"archive plugin is not initialized"}'
+        try:
+            event = context.context.event
+        except Exception:
+            return '{"ok":false,"error":"no message event in tool context"}'
+        return await plugin.tool_range(
+            event,
+            session_id=session_id,
+            after=after,
+            before=before,
+            sender=sender,
+            limit=limit,
+            offset=offset,
+        )
+
+
+@dataclass
+class ArchiveStatsTool(FunctionTool[AstrAgentContext]):
+    """Count and summarize archive messages in a time range."""
+
+    __pydantic_config__ = {"arbitrary_types_allowed": True}
+
+    plugin: Any = None
+
+    name: str = "archive_chat_stats"
+    description: str = (
+        "统计某一会话在指定时间段内的消息数量、发送者、角色和起止时间。"
+        "用这个接口精确回答「从某条消息到现在有多少条」「今天群里聊了多少」等问题；"
+        "内置 get_group_message_history 只读最近 500 条，不能做精确统计。"
+    )
+    parameters: dict[str, Any] = field(
+        default_factory=lambda: {
+            "type": "object",
+            "properties": {
+                "session_id": {
+                    "type": "string",
+                    "description": "会话 UMO；留空使用当前会话。",
+                    "default": "",
+                },
+                "after": {
+                    "type": "string",
+                    "description": "起始时间，ISO 日期/时间或时间戳。",
+                    "default": "",
+                },
+                "before": {
+                    "type": "string",
+                    "description": "结束时间，ISO 日期/时间或时间戳。",
+                    "default": "",
+                },
+                "sender": {
+                    "type": "string",
+                    "description": "可选：按发送者过滤统计。",
+                    "default": "",
+                },
+            },
+        }
+    )
+
+    async def call(
+        self,
+        context: ContextWrapper[AstrAgentContext],
+        session_id: str = "",
+        after: str = "",
+        before: str = "",
+        sender: str = "",
+    ) -> ToolExecResult:
+        plugin = self.plugin
+        if plugin is None:
+            return '{"ok":false,"error":"archive plugin is not initialized"}'
+        try:
+            event = context.context.event
+        except Exception:
+            return '{"ok":false,"error":"no message event in tool context"}'
+        return await plugin.tool_stats(
+            event,
+            session_id=session_id,
+            after=after,
+            before=before,
+            sender=sender,
+        )
+
+
+@dataclass
 class ArchiveReadTool(FunctionTool[AstrAgentContext]):
     """Read a specific archived message plus nearby original context."""
 

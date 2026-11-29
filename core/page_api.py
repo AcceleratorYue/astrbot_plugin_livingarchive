@@ -95,6 +95,8 @@ class ArchivePageApi:
             ("settings/update", self.update_settings, ["POST"], "LivingArchive update storage settings"),
             ("audit", self.audit, ["GET"], "LivingArchive tool audit"),
             ("recall/test", self.test_recall, ["POST"], "LivingArchive recall test"),
+            ("range/stats", self.range_stats, ["GET"], "LivingArchive time range stats"),
+            ("range/messages", self.range_messages, ["GET"], "LivingArchive time range messages"),
             ("verify", self.verify, ["GET"], "LivingArchive verify memory against raw records"),
         )
         for suffix, handler, methods, description in routes:
@@ -154,6 +156,11 @@ class ArchivePageApi:
         meta = await self.plugin.store.session_meta()
         policy = self.plugin.policy.get()
         maintenance = self.maintenance.stats() if self.maintenance else {}
+        official_enabled, official_max = (False, 700)
+        try:
+            official_enabled, official_max = self.plugin._official_history_settings()
+        except Exception:
+            pass
         return _ok(
             {
                 "messages": meta["messages"],
@@ -169,6 +176,8 @@ class ArchivePageApi:
                 "embedding_model": getattr(self.plugin.embedding, "model", ""),
                 "embedding_dim": getattr(self.plugin.embedding, "dim", 0),
                 "embedding_mode": str(cfg(self.plugin.config, "embedding.mode", "window")),
+                "official_history_enabled": official_enabled,
+                "official_history_max_cnt": official_max,
                 "maintenance": maintenance,
             }
         )
@@ -507,6 +516,49 @@ class ArchivePageApi:
                 "error": response.error,
             }
         )
+
+    async def range_stats(self):
+        if not self.ready:
+            return _error("LivingArchive 尚未初始化完成")
+        session_id = str(_arg("session_id", "") or "").strip()
+        if not session_id:
+            return _error("session_id 不能为空")
+        try:
+            result = await self.plugin.search.range_stats(
+                _PageEvent(session_id),
+                session_id=session_id,
+                after=str(_arg("after", "") or ""),
+                before=str(_arg("before", "") or ""),
+                sender=str(_arg("sender", "") or ""),
+            )
+        except Exception as exc:
+            return _error(f"统计失败: {exc}")
+        return _ok(result) if result.get("ok") else _error(result.get("error") or "统计失败")
+
+    async def range_messages(self):
+        if not self.ready:
+            return _error("LivingArchive 尚未初始化完成")
+        session_id = str(_arg("session_id", "") or "").strip()
+        if not session_id:
+            return _error("session_id 不能为空")
+        try:
+            limit = max(1, min(300, int(_arg("limit", "100") or 100)))
+            offset = max(0, int(_arg("offset", "0") or 0))
+        except ValueError:
+            limit, offset = 100, 0
+        try:
+            result = await self.plugin.search.range_messages(
+                _PageEvent(session_id),
+                session_id=session_id,
+                after=str(_arg("after", "") or ""),
+                before=str(_arg("before", "") or ""),
+                sender=str(_arg("sender", "") or ""),
+                limit=limit,
+                offset=offset,
+            )
+        except Exception as exc:
+            return _error(f"查询失败: {exc}")
+        return _ok(result) if result.get("ok") else _error(result.get("error") or "查询失败")
 
     async def verify(self):
         if not self.ready:

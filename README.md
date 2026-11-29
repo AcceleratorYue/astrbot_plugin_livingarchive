@@ -19,7 +19,7 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
   - `user`：跨会话时只返回当前用户本人与 bot 的消息；
   - `global`：所有非黑名单会话；
 - 中文 FTS5（二字组）+ 窗口级 embedding，BM25 + 向量 RRF 融合；
-- 提供三个 LLM 工具：`search_chat_archive`、`read_chat_archive`、`verify_archive_memory`，按需调用，不自动注入；
+- 提供五个 LLM 工具：`search_chat_archive`、`read_chat_archive`、`read_chat_archive_range`、`archive_chat_stats`、`verify_archive_memory`，按需调用，不自动注入；
 - 审计每次工具调用的作用域、结果条数与耗时（默认不记录查询原文）。
 
 ## 不做什么
@@ -55,6 +55,7 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 ## 命令（管理员）
 
 - `/archive stats`：消息/窗口/embedding/DB/备份/保留状态
+- `/archive count [after] [before] [sender]`：当前会话精确条数统计
 - `/archive check-blacklist`：逐项检查黑名单会话是否 0 行
 - `/archive search <关键词> [k]`：按当前作用域检索原文
 - `/archive verify <memory_id>`：核对 LivingMemory 记忆的源窗口与 Archive 原文
@@ -107,10 +108,30 @@ python scripts/restore_backup.py <backup.db> --apply  # 覆盖当前 archive.db
 
 恢复前会自动把当前数据库复制为 `archive.db.pre_restore_<时间>`。
 
+## 与 AstrBot 内置消息记录工具的关系
+
+AstrBot 内置 `get_group_message_history` 与 Archive 有部分重叠：
+
+| | 内置 `get_group_message_history` | LivingArchive |
+|---|---|---|
+| 范围 | 仅当前群 | 当前群 + 按作用域跨会话 |
+| 深度 | 默认最多 500/700 条（可配） | 受 Archive 保留策略限制，可到全量 |
+| 时间范围 | 只能向前翻页/关键词 | `after` / `before` 精确时段 |
+| 统计 | 无精确计数接口 | `archive_chat_stats`、`/archive count` |
+| 时段列表 | 无 | `read_chat_archive_range`、Dashboard 时段查询 |
+
+两者工具名不冲突，可以共存。优化建议：
+
+- 如果只用 Archive，建议在 AstrBot 配置里关闭 `provider_ltm_settings.group_message_history_enable`，避免模型在两个相似工具之间犹豫；
+- 如果保留内置工具，让模型把「最近 500 条上下文」交给内置工具，把「统计/时段/跨会话/更早历史」交给 Archive；
+- Archive 启动时如果检测到内置工具开启，会打日志提示；Dashboard 也会显示提示。
+
 ## 工具
 
 - `search_chat_archive(query, limit=5, sender="", after="", before="", context_messages=2)`
 - `read_chat_archive(message_id, before=2, after=2)`
+- `read_chat_archive_range(session_id="", after="", before="", sender="", limit=50, offset=0)`：按时段读原文
+- `archive_chat_stats(session_id="", after="", before="", sender="")`：精确统计
 - `verify_archive_memory(memory_id)`：核对 LivingMemory 记忆与原文依据（默认仅管理员）
 
 工具只在模型需要原话/时间/细节时调用，不自动注入。

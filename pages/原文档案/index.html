@@ -22,6 +22,7 @@
 
     <section class="stats" id="stats"></section>
     <p class="hint">保留期在插件配置 <code>storage.retention_days</code> 设置（0 = 永久）；备份保留 <code>storage.backup_keep_days</code> 天。</p>
+    <p class="hint" id="official-hint" hidden></p>
     <div class="settings-bar">
       <label>保留天数 <input id="s-retention" type="number" min="0" max="36500" step="1" /></label>
       <label>备份保留天数 <input id="s-backup-keep" type="number" min="1" max="3650" step="1" /></label>
@@ -45,6 +46,18 @@
         <span id="r-status" class="status"></span>
       </div>
       <pre id="r-output" class="recall-output"></pre>
+    </details>
+
+    <details class="panel recall-panel">
+      <summary>时段统计 / 定向查询（不需要关键词）</summary>
+      <div class="recall-row">
+        <label class="range-field">开始 <input id="range-after" type="datetime-local" /></label>
+        <label class="range-field">结束 <input id="range-before" type="datetime-local" /></label>
+        <button id="btn-range-stats" class="btn primary" type="button">统计条数</button>
+        <button id="btn-range-messages" class="btn" type="button">查询消息</button>
+        <span id="range-status" class="status"></span>
+      </div>
+      <pre id="range-output" class="recall-output"></pre>
     </details>
 
     <details class="panel recall-panel">
@@ -142,6 +155,7 @@
       <div id="detail-body" class="detail-body"></div>
     </dialog>
 
+    <script src="/api/plugin/page/bridge-sdk.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable, Iterable
@@ -643,6 +644,189 @@ class ArchiveSearch:
             text=text,
             cross_session=cross_session,
         )
+
+    @staticmethod
+    def _session_group(session_id: str) -> str:
+        return session_id.rsplit(":", 1)[-1] if "GroupMessage" in session_id else ""
+
+    async def _range_scope(self, event: Any, session_id: str = "") -> dict[str, Any]:
+        policy: LMPolicy = self.plugin.policy.get()
+        current_session = str(getattr(event, "unified_msg_origin", "") or "")
+        target = str(session_id or current_session or "").strip()
+        if not target:
+            return {"error": "session_id is empty"}
+        if policy.is_blacklisted(target, self._session_group(target)):
+            return {"error": "session is in LivingMemory blacklist"}
+        mode = policy.mode
+        if mode == "legacy":
+            mode = "session" if policy.use_session_filtering else "global"
+        isolated = policy.is_isolated(current_session)
+        effective_mode = "session" if isolated else mode
+        if policy.is_isolated(target) and target != current_session:
+            return {"error": "session is isolated"}
+        if effective_mode == "session" and target != current_session:
+            return {"error": "session scope only allows the current session"}
+        platform = ""
+        try:
+            platform = str(event.get_platform_name() or "")
+        except Exception:
+            platform = ""
+        viewer = ""
+        try:
+            viewer = policy.identity(
+                platform,
+                str(event.get_sender_id() or ""),
+                str(event.get_sender_name() or ""),
+            )
+        except Exception:
+            pass
+        user_cross = False
+        if effective_mode == "user" and target != current_session:
+            if not viewer:
+                return {"error": "user identity is unavailable"}
+            allowed = set(
+                await self.plugin.store.allowed_session_ids(
+                    viewer, platform, ignore_platform=policy.ignore_platform
+                )
+            )
+            if target not in allowed:
+                return {"error": "session is not allowed for this user"}
+            user_cross = True
+        current_persona: str | None = None
+        if policy.use_persona_filtering:
+            try:
+                current_persona = await resolve_persona_id(self.plugin.context, event)
+            except Exception:
+                current_persona = None
+
+        def visible(row: Any) -> bool:
+            session = str(row["session_id"])
+            if policy.is_blacklisted(session, str(row["group_id"] or "")):
+                return False
+            if policy.is_isolated(session) and session != current_session:
+                return False
+            if policy.use_persona_filtering and current_persona:
+                persona = str(row["persona_id"] or "") if "persona_id" in row.keys() else ""
+                if persona not in (current_persona, ""):
+                    return False
+            if user_cross:
+                return (
+                    str(row["sender_identity"] or "") == viewer
+                    or str(row["role"] or "") == "assistant"
+                )
+            return True
+
+        return {
+            "policy": policy,
+            "mode": mode,
+            "effective_mode": effective_mode,
+            "current_session": current_session,
+            "session_id": target,
+            "viewer": viewer,
+            "user_cross": user_cross,
+            "visible": visible,
+        }
+
+    async def range_stats(
+        self,
+        event: Any,
+        *,
+        session_id: str = "",
+        after: str = "",
+        before: str = "",
+        sender: str = "",
+    ) -> dict[str, Any]:
+        scope = await self._range_scope(event, session_id)
+        if scope.get("error"):
+            return {"ok": False, "error": scope["error"]}
+        after_ts = _parse_time_bound(after, end=False)
+        before_ts = _parse_time_bound(before, end=True)
+        rows = await self.plugin.store.range_messages(
+            session_id=scope["session_id"],
+            start_ts=after_ts,
+            end_ts=before_ts,
+            sender=sender,
+        )
+        visible_rows = [row for row in rows if scope["visible"](row)]
+        senders = Counter(
+            str(row["sender_name"] or row["sender_id"] or "未知") for row in visible_rows
+        )
+        roles = Counter(str(row["role"] or "user") for row in visible_rows)
+        first = visible_rows[0] if visible_rows else None
+        last = visible_rows[-1] if visible_rows else None
+        session_counts = {
+            item["session_id"]: item["count"]
+            for item in await self.plugin.store.session_message_counts()
+        }
+        return {
+            "ok": True,
+            "session_id": scope["session_id"],
+            "scope": scope["effective_mode"],
+            "after": after,
+            "before": before,
+            "sender": sender,
+            "total": len(visible_rows),
+            "archive_total": int(session_counts.get(scope["session_id"], 0)),
+            "first": format_ts(float(first["timestamp"])) if first else "",
+            "last": format_ts(float(last["timestamp"])) if last else "",
+            "unique_senders": len(senders),
+            "top_senders": [
+                {"sender": name, "count": count} for name, count in senders.most_common(10)
+            ],
+            "roles": dict(roles),
+            "characters": sum(len(str(row["content"] or "")) for row in visible_rows),
+        }
+
+    async def range_messages(
+        self,
+        event: Any,
+        *,
+        session_id: str = "",
+        after: str = "",
+        before: str = "",
+        sender: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        scope = await self._range_scope(event, session_id)
+        if scope.get("error"):
+            return {"ok": False, "error": scope["error"], "messages": []}
+        after_ts = _parse_time_bound(after, end=False)
+        before_ts = _parse_time_bound(before, end=True)
+        try:
+            limit = max(1, min(200, int(limit or 50)))
+            offset = max(0, int(offset or 0))
+        except (TypeError, ValueError):
+            limit, offset = 50, 0
+        rows = await self.plugin.store.range_messages(
+            session_id=scope["session_id"],
+            start_ts=after_ts,
+            end_ts=before_ts,
+            sender=sender,
+        )
+        visible_rows = [row for row in rows if scope["visible"](row)]
+        subset = visible_rows[offset : offset + limit]
+        messages = [
+            {
+                "message_id": int(row["id"]),
+                "timestamp": format_ts(float(row["timestamp"] or 0)),
+                "role": str(row["role"] or "user"),
+                "sender": str(row["sender_name"] or row["sender_id"] or "未知"),
+                "content": str(row["content"] or ""),
+            }
+            for row in subset
+        ]
+        return {
+            "ok": True,
+            "session_id": scope["session_id"],
+            "scope": scope["effective_mode"],
+            "total": len(visible_rows),
+            "returned": len(messages),
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + len(messages) < len(visible_rows),
+            "messages": messages,
+        }
 
     async def read(
         self,

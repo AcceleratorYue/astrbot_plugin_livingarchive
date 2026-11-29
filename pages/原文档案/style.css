@@ -51,6 +51,8 @@ h2 { margin: 0; font-size: 17px; }
 .recall-panel summary { cursor: pointer; font-weight: 600; }
 .recall-row { display: flex; align-items: center; gap: 8px; margin: 10px 0; }
 .recall-row input { flex: 1; min-width: 220px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--bg); color: var(--text); font: inherit; }
+.range-field { display: flex; align-items: center; gap: 6px; }
+.range-field input { min-width: 0; flex: 0 1 190px; }
 .recall-output { margin: 0; white-space: pre-wrap; max-height: 320px; overflow: auto; font-size: 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 10px; }
 .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
 .stat .k { color: var(--muted); font-size: 12px; }

@@ -47,7 +47,13 @@ from .core.text import (
     sha1_text,
     truncate,
 )
-from .core.tools import ArchiveReadTool, ArchiveSearchTool, ArchiveVerifyTool
+from .core.tools import (
+    ArchiveRangeTool,
+    ArchiveReadTool,
+    ArchiveSearchTool,
+    ArchiveStatsTool,
+    ArchiveVerifyTool,
+)
 
 _ACTIVE_PLUGIN_REF: weakref.ReferenceType | None = None
 
@@ -151,8 +157,27 @@ class LivingArchivePlugin(Star):
                 f"[LivingArchive] 初始化完成: 消息 {meta['messages']} 条, "
                 f"会话 {meta['sessions']} 个, 窗口 {meta['windows']} 个, DB {self.db_path}"
             )
+            official_enabled, official_max = self._official_history_settings()
+            if official_enabled:
+                logger.warning(
+                    "[LivingArchive] AstrBot 内置 get_group_message_history 已开启"
+                    f"（上限 {official_max} 条）；与 Archive 的 range/stats 工具功能重叠，"
+                    "建议在 AstrBot 配置中关闭 group_message_history_enable，或仅让模型用 Archive 做统计/时段查询。"
+                )
         except Exception as exc:
             logger.error(f"[LivingArchive] 初始化失败: {exc}", exc_info=True)
+
+    def _official_history_settings(self) -> tuple[bool, int]:
+        try:
+            config_path = Path(self.data_dir).resolve().parent.parent / "cmd_config.json"
+            with open(config_path, "r", encoding="utf-8-sig") as fh:
+                config = json.load(fh)
+            settings = config.get("provider_ltm_settings", {}) or {}
+            return bool(settings.get("group_message_history_enable", False)), int(
+                settings.get("group_message_history_max_cnt", 700)
+            )
+        except Exception:
+            return False, 700
 
     def _register_tools(self) -> None:
         if self._llm_tools_registered:
@@ -162,10 +187,12 @@ class LivingArchivePlugin(Star):
                 ArchiveSearchTool(plugin=self),
                 ArchiveReadTool(plugin=self),
                 ArchiveVerifyTool(plugin=self),
+                ArchiveRangeTool(plugin=self),
+                ArchiveStatsTool(plugin=self),
             )
             self._llm_tools_registered = True
             logger.info(
-                "[LivingArchive] 已注册 search_chat_archive / read_chat_archive / verify_archive_memory"
+                "[LivingArchive] 已注册 search/read/verify/range/stats 工具"
             )
         except Exception as exc:
             logger.warning(f"[LivingArchive] 注册 LLM 工具失败: {exc}")
@@ -749,6 +776,69 @@ class LivingArchivePlugin(Star):
             default=str,
         )
 
+    async def tool_range(
+        self,
+        event: AstrMessageEvent,
+        *,
+        session_id: str = "",
+        after: str = "",
+        before: str = "",
+        sender: str = "",
+        limit: int = 50,
+        offset: int = 0,
+    ) -> str:
+        if not self._consume_tool_budget(event):
+            return json.dumps(
+                {"ok": False, "error": "tool call budget exceeded for this turn"},
+                ensure_ascii=False,
+            )
+        try:
+            result = await self.search.range_messages(
+                event,
+                session_id=session_id,
+                after=after,
+                before=before,
+                sender=sender,
+                limit=limit,
+                offset=offset,
+            )
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False
+            )
+        if result.get("ok"):
+            for item in result.get("messages", []):
+                item["content"] = truncate(str(item.get("content") or ""), 2000)
+        return json.dumps(result, ensure_ascii=False, default=str)
+
+    async def tool_stats(
+        self,
+        event: AstrMessageEvent,
+        *,
+        session_id: str = "",
+        after: str = "",
+        before: str = "",
+        sender: str = "",
+    ) -> str:
+        if not self._consume_tool_budget(event):
+            return json.dumps(
+                {"ok": False, "error": "tool call budget exceeded for this turn"},
+                ensure_ascii=False,
+            )
+        try:
+            result = await self.search.range_stats(
+                event,
+                session_id=session_id,
+                after=after,
+                before=before,
+                sender=sender,
+            )
+        except Exception as exc:
+            return json.dumps(
+                {"ok": False, "error": f"{type(exc).__name__}: {exc}"}, ensure_ascii=False
+            )
+        return json.dumps(result, ensure_ascii=False, default=str)
+
     # ------------------------------------------------------------------ commands
     @filter.command_group("archive")
     def archive(self):
@@ -787,6 +877,40 @@ class LivingArchivePlugin(Star):
             f"保留: {maintenance.get('retention_days')} 天 / 备份保留: {maintenance.get('backup_keep_days')} 天\n"
             f"最近备份: {last_backup_text}\n"
             f"Embedding: {self.embedding.model or '未就绪'} (dim={self.embedding.dim or '?'})"
+        )
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("count")
+    async def archive_count(
+        self,
+        event: AstrMessageEvent,
+        after: str = "",
+        before: str = "",
+        sender: str = "",
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        result = await self.search.range_stats(
+            event, after=after, before=before, sender=sender
+        )
+        if not result.get("ok"):
+            yield event.plain_result(f"统计失败：{result.get('error')}")
+            return
+        yield event.plain_result(
+            f"当前会话消息数：{result.get('total')} 条"
+            f"（归档总计 {result.get('archive_total')} 条）\n"
+            f"时间范围：{result.get('first') or '不限'} ~ {result.get('last') or '不限'}\n"
+            f"唯一发送者：{result.get('unique_senders')}；角色：{result.get('roles')}"
+            + (
+                "\nTop 发送者："
+                + "、".join(
+                    f"{item['sender']}({item['count']})"
+                    for item in (result.get("top_senders") or [])[:5]
+                )
+                if result.get("top_senders")
+                else ""
+            )
         )
 
     @permission_type(PermissionType.ADMIN)

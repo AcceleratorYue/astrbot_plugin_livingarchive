@@ -974,6 +974,38 @@ class ArchiveStore:
             )
             await self.connection.commit()
 
+    async def range_messages(
+        self,
+        *,
+        session_id: str,
+        start_ts: float | None = None,
+        end_ts: float | None = None,
+        sender: str = "",
+    ) -> list[aiosqlite.Row]:
+        """Return all messages in a session/time range in chronological order."""
+        where = ["session_id = ?"]
+        params: list[Any] = [session_id]
+        if start_ts is not None:
+            where.append("timestamp >= ?")
+            params.append(float(start_ts))
+        if end_ts is not None:
+            where.append("timestamp <= ?")
+            params.append(float(end_ts))
+        if sender:
+            where.append(
+                "(sender_name LIKE ? OR sender_id = ? OR sender_identity LIKE ?)"
+            )
+            pattern = f"%{sender}%"
+            params.extend([pattern, sender, pattern])
+        sql = (
+            "SELECT * FROM archive_messages WHERE "
+            + " AND ".join(where)
+            + " ORDER BY timestamp ASC, id ASC"
+        )
+        async with self._lock:
+            rows = await (await self.connection.execute(sql, params)).fetchall()
+        return list(rows)
+
     async def query_messages(
         self,
         *,

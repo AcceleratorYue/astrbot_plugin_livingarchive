@@ -85,6 +85,14 @@
       .map((item) => `<option value="${esc(item.name)}">${esc(item.name)} · ${bytes(item.size_bytes)}</option>`)
       .join("");
     if (backups.some((item) => item.name === previous)) select.value = previous;
+    const hint = $("official-hint");
+    if (hint) {
+      const enabled = Boolean(state.stats?.official_history_enabled);
+      hint.hidden = !enabled;
+      hint.textContent = enabled
+        ? `检测到 AstrBot 内置 get_group_message_history 已开启（上限 ${state.stats.official_history_max_cnt || 500} 条），与 Archive 的 range/stats 工具重叠；建议在 AstrBot 配置中关闭 group_message_history_enable。`
+        : "";
+    }
   }
 
   async function loadSettings() {
@@ -298,6 +306,58 @@
     }
   }
 
+  function rangeParams() {
+    const sessionId = $("f-session").value;
+    if (!sessionId) throw new Error("请先在下方会话筛选器选择会话");
+    const afterValue = $("range-after").value;
+    const beforeValue = $("range-before").value;
+    return {
+      session_id: sessionId,
+      after: afterValue ? new Date(afterValue).toISOString() : "",
+      before: beforeValue ? new Date(beforeValue).toISOString() : "",
+    };
+  }
+
+  async function runRangeStats() {
+    $("btn-range-stats").disabled = true;
+    $("range-status").textContent = "统计中…";
+    try {
+      const data = await apiGet("range/stats", rangeParams());
+      $("range-status").textContent = `${data.total} 条 · 会话总计 ${data.archive_total} 条`;
+      $("range-output").textContent = [
+        `会话: ${data.session_id}`,
+        `范围: ${data.after || "不限"} ~ ${data.before || "不限"}`,
+        `条数: ${data.total}`,
+        `首条: ${data.first || "—"}`,
+        `末条: ${data.last || "—"}`,
+        `唯一发送者: ${data.unique_senders}`,
+        `角色: ${JSON.stringify(data.roles)}`,
+        `Top 发送者: ${(data.top_senders || []).map((x) => `${x.sender}(${x.count})`).join("、")}`,
+      ].join("\n");
+    } catch (error) {
+      $("range-status").textContent = "失败：" + error.message;
+    } finally {
+      $("btn-range-stats").disabled = false;
+    }
+  }
+
+  async function runRangeMessages() {
+    $("btn-range-messages").disabled = true;
+    $("range-status").textContent = "查询中…";
+    try {
+      const params = rangeParams();
+      const data = await apiGet("range/messages", { ...params, limit: 100, offset: 0 });
+      $("range-status").textContent = `${data.total} 条，显示 ${data.returned} 条${data.has_more ? "（还有更多）" : ""}`;
+      $("range-output").textContent = (data.messages || [])
+        .map((item) => `[${item.timestamp}] ${item.sender}: ${item.content}`)
+        .join("\n") || "该时段没有消息。";
+    } catch (error) {
+      $("range-status").textContent = "失败：" + error.message;
+    } finally {
+      $("btn-range-messages").disabled = false;
+    }
+  }
+
   async function runRecallTest() {
     const query = $("r-query").value.trim();
     const sessionId = $("f-session").value;
@@ -446,6 +506,8 @@
     $("r-query").addEventListener("keydown", (event) => { if (event.key === "Enter") runRecallTest(); });
     $("btn-verify").addEventListener("click", runVerify);
     $("v-memory").addEventListener("keydown", (event) => { if (event.key === "Enter") runVerify(); });
+    $("btn-range-stats").addEventListener("click", runRangeStats);
+    $("btn-range-messages").addEventListener("click", runRangeMessages);
     $("btn-save-settings").addEventListener("click", saveSettings);
     $("btn-restore").addEventListener("click", restoreBackup);
     $("btn-audit").addEventListener("click", () => loadAudit(true));
