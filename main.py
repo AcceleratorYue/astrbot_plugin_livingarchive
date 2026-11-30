@@ -513,21 +513,30 @@ class LivingArchivePlugin(Star):
                 self._schedule_capture(event, role="tool", resp=resp)
 
     # ------------------------------------------------------------------ tools
-    def _consume_tool_budget(self, event: AstrMessageEvent) -> bool:
+    def _consume_tool_budget(self, event: AstrMessageEvent, kind: str = "search") -> bool:
+        config_key = {
+            "stats": "search.max_stats_calls_per_turn",
+            "range": "search.max_range_calls_per_turn",
+        }.get(kind, "search.max_tool_calls_per_turn")
+        extra_key = {
+            "stats": "archive_stats_calls",
+            "range": "archive_range_calls",
+        }.get(kind, "archive_tool_calls")
+        default_limit = {"stats": 20, "range": 8}.get(kind, 3)
         try:
-            max_calls = int(cfg(self.config, "search.max_tool_calls_per_turn", 3))
+            max_calls = int(cfg(self.config, config_key, default_limit))
         except (TypeError, ValueError):
-            max_calls = 3
+            max_calls = default_limit
         if max_calls <= 0:
             return True
         try:
-            used = int(event.get_extra("archive_tool_calls", 0) or 0)
+            used = int(event.get_extra(extra_key, 0) or 0)
         except Exception:
             used = 0
         if used >= max_calls:
             return False
         try:
-            event.set_extra("archive_tool_calls", used + 1)
+            event.set_extra(extra_key, used + 1)
         except Exception:
             pass
         return True
@@ -787,9 +796,9 @@ class LivingArchivePlugin(Star):
         limit: int = 50,
         offset: int = 0,
     ) -> str:
-        if not self._consume_tool_budget(event):
+        if not self._consume_tool_budget(event, "range"):
             return json.dumps(
-                {"ok": False, "error": "tool call budget exceeded for this turn"},
+                {"ok": False, "error": "range tool budget exceeded for this turn"},
                 ensure_ascii=False,
             )
         try:
@@ -819,10 +828,11 @@ class LivingArchivePlugin(Star):
         after: str = "",
         before: str = "",
         sender: str = "",
+        bucket: str = "",
     ) -> str:
-        if not self._consume_tool_budget(event):
+        if not self._consume_tool_budget(event, "stats"):
             return json.dumps(
-                {"ok": False, "error": "tool call budget exceeded for this turn"},
+                {"ok": False, "error": "stats tool budget exceeded for this turn"},
                 ensure_ascii=False,
             )
         try:
@@ -832,6 +842,7 @@ class LivingArchivePlugin(Star):
                 after=after,
                 before=before,
                 sender=sender,
+                bucket=bucket,
             )
         except Exception as exc:
             return json.dumps(

@@ -296,9 +296,20 @@
         "default": 1500
       },
       "max_tool_calls_per_turn": {
-        "description": "单轮工具最大调用次数",
+        "description": "单轮搜索/读取工具最大调用次数",
         "type": "int",
         "default": 3
+      },
+      "max_stats_calls_per_turn": {
+        "description": "单轮统计工具最大调用次数",
+        "type": "int",
+        "default": 20,
+        "hint": "统计很轻量；需要按小时的分桶时请一次调用并传 bucket=hour"
+      },
+      "max_range_calls_per_turn": {
+        "description": "单轮时段读取工具最大调用次数",
+        "type": "int",
+        "default": 8
       },
       "cache_seconds": {
         "description": "相同查询缓存秒数",

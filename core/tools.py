@@ -229,6 +229,7 @@ class ArchiveStatsTool(FunctionTool[AstrAgentContext]):
     description: str = (
         "统计某一会话在指定时间段内的消息数量、发送者、角色和起止时间。"
         "用这个接口精确回答「从某条消息到现在有多少条」「今天群里聊了多少」等问题；"
+        "需要按小时/按天汇总时，传 bucket=hour 或 bucket=day 一次拿到分桶结果，不要逐小时调用；"
         "内置 get_group_message_history 只读最近 500 条，不能做精确统计。"
     )
     parameters: dict[str, Any] = field(
@@ -255,6 +256,11 @@ class ArchiveStatsTool(FunctionTool[AstrAgentContext]):
                     "description": "可选：按发送者过滤统计。",
                     "default": "",
                 },
+                "bucket": {
+                    "type": "string",
+                    "description": "可选分桶：hour 或 day；一次返回每个时段的条数。",
+                    "default": "",
+                },
             },
         }
     )
@@ -266,6 +272,7 @@ class ArchiveStatsTool(FunctionTool[AstrAgentContext]):
         after: str = "",
         before: str = "",
         sender: str = "",
+        bucket: str = "",
     ) -> ToolExecResult:
         plugin = self.plugin
         if plugin is None:
@@ -280,6 +287,7 @@ class ArchiveStatsTool(FunctionTool[AstrAgentContext]):
             after=after,
             before=before,
             sender=sender,
+            bucket=bucket,
         )
 
 

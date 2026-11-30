@@ -42,6 +42,7 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 - `search.sender_boost`：查询中出现发送者昵称/ID 时的加成
 - `search.mmr_lambda`：MMR 多样性，1.0 关闭
 - `search.aggregate_enabled` / `aggregate_similarity` / `aggregate_window_hours`：多人重复内容的聚合
+- `search.max_tool_calls_per_turn` / `max_stats_calls_per_turn` / `max_range_calls_per_turn`：搜索 / 统计 / 时段读取的单轮预算（默认 3 / 20 / 8）
 - `search.context_before` / `context_after`：命中后附带的原文条数，默认 2 / 2
 - `access.follow_livingmemory_scope`：默认 `true`
 - `access.log_query_text`：默认 `false`（只记录 query hash）
@@ -131,8 +132,10 @@ AstrBot 内置 `get_group_message_history` 与 Archive 有部分重叠：
 - `search_chat_archive(query, limit=5, sender="", after="", before="", context_messages=2)`
 - `read_chat_archive(message_id, before=2, after=2)`
 - `read_chat_archive_range(session_id="", after="", before="", sender="", limit=50, offset=0)`：按时段读原文
-- `archive_chat_stats(session_id="", after="", before="", sender="")`：精确统计
+- `archive_chat_stats(session_id="", after="", before="", sender="", bucket="hour|day")`：精确统计；分桶时一次返回每小时/每天条数
 - `verify_archive_memory(memory_id)`：核对 LivingMemory 记忆与原文依据（默认仅管理员）
+
+> 统计与时段查询只覆盖 Archive 安装后的捕获数据（以及你主动导入的历史）；不会凭空恢复安装前的聊天。
 
 工具只在模型需要原话/时间/细节时调用，不自动注入。
 

@@ -315,6 +315,7 @@
       session_id: sessionId,
       after: afterValue ? new Date(afterValue).toISOString() : "",
       before: beforeValue ? new Date(beforeValue).toISOString() : "",
+      bucket: $("range-bucket").value,
     };
   }
 
@@ -333,6 +334,9 @@
         `唯一发送者: ${data.unique_senders}`,
         `角色: ${JSON.stringify(data.roles)}`,
         `Top 发送者: ${(data.top_senders || []).map((x) => `${x.sender}(${x.count})`).join("、")}`,
+        ...(data.buckets && data.buckets.length
+          ? ["", "分桶:", ...data.buckets.map((b) => `${b.bucket}: ${b.count}`)]
+          : []),
       ].join("\n");
     } catch (error) {
       $("range-status").textContent = "失败：" + error.message;

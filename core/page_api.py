@@ -530,6 +530,7 @@ class ArchivePageApi:
                 after=str(_arg("after", "") or ""),
                 before=str(_arg("before", "") or ""),
                 sender=str(_arg("sender", "") or ""),
+                bucket=str(_arg("bucket", "") or ""),
             )
         except Exception as exc:
             return _error(f"统计失败: {exc}")

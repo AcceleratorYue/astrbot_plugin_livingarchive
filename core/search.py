@@ -735,6 +735,7 @@ class ArchiveSearch:
         after: str = "",
         before: str = "",
         sender: str = "",
+        bucket: str = "",
     ) -> dict[str, Any]:
         scope = await self._range_scope(event, session_id)
         if scope.get("error"):
@@ -758,6 +759,18 @@ class ArchiveSearch:
             item["session_id"]: item["count"]
             for item in await self.plugin.store.session_message_counts()
         }
+        bucket_name = str(bucket or "").strip().lower()
+        buckets: list[dict[str, Any]] = []
+        if bucket_name in ("hour", "day") and visible_rows:
+            fmt = "%Y-%m-%d %H:00" if bucket_name == "hour" else "%Y-%m-%d"
+            counts: Counter[str] = Counter()
+            for row in visible_rows:
+                stamp = datetime.fromtimestamp(float(row["timestamp"] or 0)).strftime(fmt)
+                counts[stamp] += 1
+            buckets = [
+                {"bucket": key, "count": counts.get(key, 0)}
+                for key in sorted(counts)
+            ]
         return {
             "ok": True,
             "session_id": scope["session_id"],
@@ -765,6 +778,7 @@ class ArchiveSearch:
             "after": after,
             "before": before,
             "sender": sender,
+            "bucket": bucket_name if bucket_name in ("hour", "day") else "",
             "total": len(visible_rows),
             "archive_total": int(session_counts.get(scope["session_id"], 0)),
             "first": format_ts(float(first["timestamp"])) if first else "",
@@ -775,6 +789,7 @@ class ArchiveSearch:
             ],
             "roles": dict(roles),
             "characters": sum(len(str(row["content"] or "")) for row in visible_rows),
+            "buckets": buckets,
         }
 
     async def range_messages(

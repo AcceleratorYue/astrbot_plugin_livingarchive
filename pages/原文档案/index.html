@@ -53,6 +53,11 @@
       <div class="recall-row">
         <label class="range-field">开始 <input id="range-after" type="datetime-local" /></label>
         <label class="range-field">结束 <input id="range-before" type="datetime-local" /></label>
+        <select id="range-bucket">
+          <option value="">不分桶</option>
+          <option value="hour">按小时</option>
+          <option value="day">按天</option>
+        </select>
         <button id="btn-range-stats" class="btn primary" type="button">统计条数</button>
         <button id="btn-range-messages" class="btn" type="button">查询消息</button>
         <span id="range-status" class="status"></span>
