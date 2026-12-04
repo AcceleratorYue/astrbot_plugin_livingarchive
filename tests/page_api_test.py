@@ -1,12 +1,17 @@
-"""Offline page-API smoke test using a Quart request context."""
+"""Offline page-API smoke test using a Quart request context.
+
+Builds a throw-away SQLite archive so the test does not depend on a local
+deployment path; the page API only needs a handful of message rows.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import shutil
 import sys
 import tempfile
+import time
 from pathlib import Path
+from typing import Any
 
 from quart import Quart
 
@@ -16,6 +21,7 @@ sys.path.insert(0, str(ROOT))
 from core.access import LMPolicy  # noqa: E402
 from core.page_api import ArchivePageApi  # noqa: E402
 from core.store import ArchiveStore  # noqa: E402
+from core.text import dedup_hash  # noqa: E402
 
 
 class FakePolicy:
@@ -57,15 +63,43 @@ class FakePlugin:
         self.config = {"storage": {}}
 
 
+def row(*, sid: str, role: str, sender: str, content: str, ts: float) -> dict[str, Any]:
+    mid = f"m-{sid}-{role}-{int(ts * 1000)}"
+    return {
+        "platform": "test",
+        "session_id": sid,
+        "session_type": "group",
+        "group_id": sid.rsplit(":", 1)[-1],
+        "message_id": mid,
+        "turn_id": mid,
+        "role": role,
+        "sender_id": sender,
+        "sender_name": sender,
+        "sender_identity": sender,
+        "content": content,
+        "content_type": "text",
+        "reply_to": "",
+        "timestamp": ts,
+        "captured_at": ts,
+        "raw_json": None,
+        "dedup_hash": dedup_hash("test", sid, role, mid, ts, content),
+    }
+
+
 async def main() -> None:
-    src = Path(
-        r"D:/QQbot/astrbot/data/plugin_data/astrbot_plugin_livingarchive/archive.db"
-    )
     tmp = Path(tempfile.mkdtemp(prefix="livingarchive_page_"))
     db = tmp / "archive.db"
-    shutil.copy2(src, db)
     store = ArchiveStore(db)
     await store.open()
+
+    base = time.time() - 1800
+    rows = [
+        row(sid="test:GroupMessage:100", role="user", sender="u1", content="今晚几点开会", ts=base),
+        row(sid="test:GroupMessage:100", role="assistant", sender="bot", content="八点开始", ts=base + 1),
+        row(sid="test:GroupMessage:200", role="user", sender="u2", content="档案页测试消息", ts=base + 2),
+    ]
+    await store.insert_messages(rows)
+
     plugin = FakePlugin(store)
     api = ArchivePageApi(plugin)
     app = Quart(__name__)

@@ -4,13 +4,16 @@ Stop AstrBot (or at least disable the LivingArchive plugin) before --apply.
 Dry-run is the default: it validates the backup and target without writing.
 
 Usage:
-    python scripts/restore_backup.py backups/archive_backup_xxx.db
-    python scripts/restore_backup.py backups/archive_backup_xxx.db --apply
+    LIVINGARCHIVE_DB=/path/to/archive.db python scripts/restore_backup.py backups/archive_backup_xxx.db
+    python scripts/restore_backup.py backups/archive_backup_xxx.db --db /path/to/archive.db --apply
+
+``--db`` falls back to the ``LIVINGARCHIVE_DB`` environment variable when set.
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import sqlite3
 import sys
@@ -18,9 +21,8 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_DB = Path(
-    r"D:/QQbot/astrbot/data/plugin_data/astrbot_plugin_livingarchive/archive.db"
-)
+# Portable default: point LIVINGARCHIVE_DB at the deployed archive.db.
+DEFAULT_DB = Path(os.environ.get("LIVINGARCHIVE_DB", ""))
 
 
 def check_db(path: Path) -> tuple[bool, str]:
@@ -53,9 +55,15 @@ def check_db(path: Path) -> tuple[bool, str]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("backup", help="backup .db path")
-    parser.add_argument("--db", default=str(DEFAULT_DB))
+    parser.add_argument(
+        "--db",
+        default=str(DEFAULT_DB) if str(DEFAULT_DB) not in ("", ".") else "",
+        help="target archive.db path (default: env LIVINGARCHIVE_DB)",
+    )
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
+    if not args.db:
+        parser.error("--db is required (or set LIVINGARCHIVE_DB)")
 
     backup = Path(args.backup).resolve()
     target = Path(args.db).resolve()

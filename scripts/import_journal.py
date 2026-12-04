@@ -1,12 +1,17 @@
 """CLI: import a record_group_chat journal.jsonl into LivingArchive.
 
 Examples:
-    python scripts/import_journal.py "D:/QQbot/群聊记录/751966140/journal.jsonl" 751966140
+    python scripts/import_journal.py "群聊记录/751966140/journal.jsonl" 751966140 \
+        --db "/path/to/plugin_data/astrbot_plugin_livingarchive/archive.db"
     python scripts/import_journal.py ... 751966140 --apply --limit 5000
     python scripts/import_journal.py ... 751966140 --apply --build-windows
 
 Without --apply this only reports how many entries would be imported.
 Blacklisted LivingMemory sessions are refused.
+
+Path defaults come from environment variables so the script is portable:
+``LIVINGARCHIVE_DB`` for archive.db and ``LIVINGMEMORY_CONFIG`` for the
+LivingMemory config used to read the group blacklist.
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -42,8 +48,8 @@ async def main_async(args: argparse.Namespace) -> int:
     if not archive_db.exists():
         print(f"ARCHIVE_DB_MISSING {archive_db}")
         return 2
-    config_path = Path(args.config)
-    blacklist = load_blacklist(config_path) if config_path.exists() else ()
+    config_path = Path(args.config) if args.config else None
+    blacklist = load_blacklist(config_path) if config_path and config_path.exists() else ()
     store = ArchiveStore(archive_db)
     await store.open()
     try:
@@ -79,12 +85,23 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("journal", help="path to journal.jsonl")
     parser.add_argument("group_id", help="group id, e.g. 751966140")
-    parser.add_argument("--db", default=str(Path(r"D:/QQbot/astrbot/data/plugin_data/astrbot_plugin_livingarchive/archive.db")))
-    parser.add_argument("--config", default=str(Path(r"D:/QQbot/astrbot/data/config/astrbot_plugin_livingmemory_config.json")))
+    parser.add_argument(
+        "--db",
+        default=os.environ.get("LIVINGARCHIVE_DB", ""),
+        help="archive.db path (default: env LIVINGARCHIVE_DB)",
+    )
+    parser.add_argument(
+        "--config",
+        default=os.environ.get("LIVINGMEMORY_CONFIG", ""),
+        help="LivingMemory config json for blacklist (default: env LIVINGMEMORY_CONFIG)",
+    )
     parser.add_argument("--limit", type=int, default=0, help="0 = all")
     parser.add_argument("--apply", action="store_true", help="actually write")
     parser.add_argument("--build-windows", action="store_true", help="extend windows after import")
-    return asyncio.run(main_async(parser.parse_args()))
+    args = parser.parse_args()
+    if not args.db:
+        parser.error("--db is required (or set LIVINGARCHIVE_DB)")
+    return asyncio.run(main_async(args))
 
 
 if __name__ == "__main__":

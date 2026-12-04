@@ -11,7 +11,9 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 ### 新增
 
 - `CHANGELOG.md`：补齐插件标准更新日志，消除 AstrBot 启动时 `has no changelog file` 告警，Dashboard 插件详情页的「更新日志」可正常展示。
+- `logo.png`（256×256）：按 AstrBot 约定补充插件图标，Dashboard 插件列表与插件市场可正常显示。
 - `tests/run_all.py`：一键顺序执行全部离线回归测试，输出逐项结果与汇总，便于发版前验证。
+- `.gitattributes`：统一文本换行与二进制文件标记。
 - README 补充安装/更新、兼容性矩阵、页面入口、目录结构、隐私与数据保留、卸载说明与更新日志链接。
 
 ### 变更
@@ -19,7 +21,10 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 - **插件页面迁移到标准位置**：`pages/原文档案/` → `views/archive/`，并在 `metadata.yaml` 用 `views:` 声明（AstrBot 4.30 的 View 规范；View 名称限定为 `[a-zA-Z0-9_-]`，中文名不再作为目录与 View ID，仅作为标题展示）。
 - `.astrbot-plugin/i18n/*.json` 同步改为 `views.archive` 键，保留中英双语标题与描述。
 - `metadata.yaml` 新增 `category: ai_context`，版本号更新至 `0.5.1`。
-- 统一源码文件权限位（去掉多余的可执行位），补充 `.gitignore` 的通配项。
+- `core/tools.py` 改用 AstrBot 4.30 公共导入（`astrbot.api` / `astrbot.api.agents`），不再依赖内部模块路径。
+- `requirements.txt` 补依赖上界（`numpy<3`、`aiosqlite<1`）。
+- 测试与运维脚本去掉本机绝对路径：`tests/page_api_test.py` 改为自建临时库，`scripts/import_journal.py`、`scripts/restore_backup.py` 改用 `LIVINGARCHIVE_DB` / `LIVINGMEMORY_CONFIG` 环境变量。
+- 统一源码文件权限位（去掉多余的可执行位），补充 `.gitignore` 的缓存/编辑器目录项。
 - 版本号 0.5.0 → 0.5.1。
 
 ### 升级注意
@@ -31,6 +36,8 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 ## 0.5.0 (2026-12-04)
 
 媒体本地化版本：图片/语音/视频/文件首次出现时落盘保存，聊天原文中的临时 CDN 链接替换为本地路径；同时优化窗口 embedding 的批处理吞吐。
+
+> 本版未单独发版，内容随 `0.5.1` 一同发布。
 
 ### 新增
 

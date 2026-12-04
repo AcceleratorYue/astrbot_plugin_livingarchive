@@ -9,12 +9,16 @@ backups/
 __pycache__/
 *.py[cod]
 *.pyo
+*.db-journal
 .venv/
 venv/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
 .coverage
 htmlcov/
+.idea/
+.vscode/
 
 # Local build/test artifacts
 dist/
