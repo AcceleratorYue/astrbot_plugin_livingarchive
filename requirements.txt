@@ -1,2 +1,5 @@
+# LivingArchive runtime dependencies.
+# aiosqlite / numpy already ship with AstrBot; they are declared here so the
+# plugin manager can verify them on minimal deployments.
 numpy>=1.24
 aiosqlite>=0.19

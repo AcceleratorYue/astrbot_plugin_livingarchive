@@ -32,6 +32,7 @@ from .core.embedding import EmbeddingService
 from .core.importer import import_journal
 from .core.lm_bridge import LivingMemoryBridge
 from .core.maintenance import MaintenanceService
+from .core.media import MediaService
 from .core.page_api import ArchivePageApi
 from .core.persona import resolve_persona_id
 from .core.search import ArchiveSearch
@@ -105,6 +106,7 @@ class LivingArchivePlugin(Star):
             follow_scope=as_bool(cfg(self.config, "access.follow_livingmemory_scope", True), True),
         )
         self.store = ArchiveStore(self.db_path)
+        self.media = MediaService(self)
         self.embedding = EmbeddingService(self)
         self.search = ArchiveSearch(self)
         self.maintenance = MaintenanceService(self)
@@ -330,8 +332,17 @@ class LivingArchivePlugin(Star):
             persona_id = str(await resolve_persona_id(self.context, event) or "")
         except Exception:
             persona_id = ""
+        media_json = "[]"
         if role == "user":
-            content = self._redact(await extract_message_content(event))
+            media_records: list[dict[str, Any]] = []
+            media_paths: dict[int, str] = {}
+            media_service = getattr(self, "media", None)
+            if media_service is not None:
+                try:
+                    media_records, media_paths = await media_service.save_event_media(event)
+                except Exception as exc:
+                    logger.debug(f"[LivingArchive] media capture failed: {exc}")
+            content = self._redact(await extract_message_content(event, media_paths))
             if not content:
                 return None
             if not turn_id:
@@ -347,6 +358,7 @@ class LivingArchivePlugin(Star):
             timestamp = safe_timestamp(getattr(event.message_obj, "timestamp", None))
             content_type = component_type(event)
             reply_to = reply_target(event)
+            media_json = dump_json(media_records)
             raw_json = None
             if as_bool(cfg(self.config, "capture.store_raw_json", False), False):
                 try:
@@ -414,6 +426,7 @@ class LivingArchivePlugin(Star):
             "timestamp": timestamp,
             "captured_at": time.time(),
             "raw_json": raw_json,
+            "media_json": media_json,
             "dedup_hash": digest,
         }
 
@@ -1107,6 +1120,27 @@ class LivingArchivePlugin(Star):
             )
         else:
             yield event.plain_result(f"未清理：{result.get('reason') or result.get('error')}")
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("prune-media")
+    async def archive_prune_media(
+        self, event: AstrMessageEvent, days: int = 0
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        result = await self.maintenance.prune_media_now(
+            days=days or None,
+            trigger="manual",
+        )
+        if not result.get("ok"):
+            yield event.plain_result(f"未清理媒体：{result.get('reason') or result.get('error')}")
+            return
+        size = int(result.get("bytes", 0)) / 1024 / 1024
+        yield event.plain_result(
+            f"媒体清理完成：删除 {result.get('removed', 0)} 个文件，"
+            f"释放 {size:.2f} MB；保留天数 {result.get('keep_days')}。"
+        )
 
     @permission_type(PermissionType.ADMIN)
     @archive.command("import")

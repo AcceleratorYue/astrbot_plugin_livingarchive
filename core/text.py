@@ -147,8 +147,16 @@ def _media_ref(component: Any, *attrs: str) -> str:
     return ""
 
 
-async def extract_message_content(event: Any) -> str:
-    """Extract text and media placeholders from an AstrBot message event."""
+async def extract_message_content(
+    event: Any,
+    media_paths: dict[int, str] | None = None,
+) -> str:
+    """Extract text and media placeholders from an AstrBot message event.
+
+    ``media_paths`` maps a component index to the local path saved by
+    :class:`core.media.MediaService`.  When present it replaces the original
+    expiring CDN/URL reference in the archived content.
+    """
     try:
         from astrbot.core.message.components import (  # type: ignore
             At,
@@ -165,26 +173,28 @@ async def extract_message_content(event: Any) -> str:
     except Exception:
         return str(getattr(event, "message_str", "") or "").strip()
 
+    local_paths = media_paths or {}
     parts: list[str] = []
-    for component in event.get_messages():
+    for index, component in enumerate(event.get_messages()):
+        local = str(local_paths.get(index) or "").strip()
         if isinstance(component, Plain):
             text = (component.text or "").strip()
             if text:
                 parts.append(text)
         elif isinstance(component, Image):
-            ref = _media_ref(component, "url", "path", "file")
+            ref = local or _media_ref(component, "url", "path", "file")
             parts.append(f"[图片: {ref}]" if ref else "[图片]")
         elif isinstance(component, Record):
-            ref = _media_ref(component, "url", "path", "file")
+            ref = local or _media_ref(component, "url", "path", "file")
             caption = str(getattr(component, "text", "") or "").strip()
             label = f"[语音: {ref}]" if ref else "[语音]"
             parts.append(f"{label} {caption}".strip())
         elif isinstance(component, Video):
-            ref = _media_ref(component, "url", "path", "file")
+            ref = local or _media_ref(component, "url", "path", "file")
             parts.append(f"[视频: {ref}]" if ref else "[视频]")
         elif isinstance(component, File):
             name = getattr(component, "name", "未知文件")
-            ref = _media_ref(component, "url", "file_")
+            ref = local or _media_ref(component, "url", "file_")
             parts.append(f"[文件: {name}{' ' + ref if ref else ''}]")
         elif isinstance(component, Face):
             parts.append(f"[表情:{getattr(component, 'id', '')}]")

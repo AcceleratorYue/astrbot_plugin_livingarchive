@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS archive_messages (
     timestamp REAL NOT NULL,
     captured_at REAL NOT NULL,
     raw_json BLOB,
+    media_json TEXT NOT NULL DEFAULT '[]',
     dedup_hash TEXT NOT NULL UNIQUE
 );
 CREATE INDEX IF NOT EXISTS idx_archive_session_time
@@ -125,7 +126,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(
 
 
 class ArchiveStore:
-    SCHEMA_VERSION = 2
+    SCHEMA_VERSION = 3
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -150,6 +151,7 @@ class ArchiveStore:
         migrations = (
             (1, self._migrate_v1),
             (2, self._migrate_v2),
+            (3, self._migrate_v3),
         )
         for version, migration in migrations:
             if current < version:
@@ -189,6 +191,15 @@ class ArchiveStore:
             """
         )
 
+    @staticmethod
+    async def _migrate_v3(conn: aiosqlite.Connection) -> None:
+        """Persist locally saved media metadata alongside each message."""
+        cols = await (await conn.execute("PRAGMA table_info(archive_messages)")).fetchall()
+        if not any(str(col["name"]) == "media_json" for col in cols):
+            await conn.execute(
+                "ALTER TABLE archive_messages ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'"
+            )
+
     async def close(self) -> None:
         if self._conn is not None:
             await self._conn.commit()
@@ -218,8 +229,8 @@ class ArchiveStore:
                             platform, session_id, session_type, group_id,
                             message_id, turn_id, role, persona_id, origin, sender_id, sender_name,
                             sender_identity, content, content_type, reply_to,
-                            timestamp, captured_at, raw_json, dedup_hash
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            timestamp, captured_at, raw_json, media_json, dedup_hash
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             row.get("platform", ""),
@@ -240,6 +251,7 @@ class ArchiveStore:
                             float(row.get("timestamp", time.time())),
                             float(row.get("captured_at", time.time())),
                             row.get("raw_json"),
+                            row.get("media_json", "[]"),
                             row["dedup_hash"],
                         ),
                     )

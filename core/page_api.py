@@ -127,6 +127,14 @@ class ArchivePageApi:
         content = str(row["content"] or "")
         if truncate_content and len(content) > 4000:
             content = content[:3999] + "…"
+        media: list[dict[str, Any]] = []
+        if "media_json" in row.keys():
+            try:
+                parsed = json.loads(row["media_json"] or "[]")
+                if isinstance(parsed, list):
+                    media = [item for item in parsed if isinstance(item, dict)]
+            except (TypeError, ValueError):
+                media = []
         return {
             "id": int(row["id"]),
             "timestamp": float(row["timestamp"] or 0),
@@ -144,6 +152,7 @@ class ArchivePageApi:
             "content": content,
             "content_type": str(row["content_type"] or ""),
             "reply_to": str(row["reply_to"] or ""),
+            "media": media,
         }
 
     @property

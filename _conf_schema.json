@@ -38,6 +38,35 @@
         "default": false,
         "hint": "默认只保存用户与 bot 的最终文本"
       },
+      "save_media": {
+        "description": "保存图片/语音/视频/文件到本地",
+        "type": "bool",
+        "default": true,
+        "hint": "第一次遇到媒体时下载到本地目录，聊天记录中写入本地路径；关闭后仍只记录原始链接"
+      },
+      "media_dir": {
+        "description": "媒体保存目录",
+        "type": "string",
+        "default": "media",
+        "hint": "相对于插件数据目录；也可以填绝对路径"
+      },
+      "media_keep_days": {
+        "description": "媒体保留天数",
+        "type": "int",
+        "default": 30,
+        "hint": "默认保留 30 天，过期文件会被自动清理；0 表示不自动清理"
+      },
+      "media_max_file_mb": {
+        "description": "单个媒体文件大小上限（MB）",
+        "type": "int",
+        "default": 50,
+        "hint": "超过上限的文件不落盘，只在聊天记录中保留原始引用"
+      },
+      "media_download_timeout_seconds": {
+        "description": "媒体下载超时（秒）",
+        "type": "int",
+        "default": 30
+      },
       "window_size": {
         "description": "窗口消息数",
         "type": "int",

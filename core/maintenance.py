@@ -40,6 +40,7 @@ class MaintenanceService:
         self._last_audit_prune_at = 0.0
         self._last_compact_at = 0.0
         self._last_limits_at = 0.0
+        self._last_media_prune_at = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -63,6 +64,13 @@ class MaintenanceService:
     def audit_keep_days(self) -> int:
         try:
             return max(0, int(cfg(self.plugin.config, "storage.audit_keep_days", 30)))
+        except (TypeError, ValueError):
+            return 30
+
+    @property
+    def media_keep_days(self) -> int:
+        try:
+            return max(0, int(cfg(self.plugin.config, "capture.media_keep_days", 30)))
         except (TypeError, ValueError):
             return 30
 
@@ -109,6 +117,9 @@ class MaintenanceService:
         )
         self._last_limits_at = float(
             await self.plugin.store.get_meta("last_limits_at", "0") or 0
+        )
+        self._last_media_prune_at = float(
+            await self.plugin.store.get_meta("last_media_prune_at", "0") or 0
         )
         if self._task is None:
             self._task = asyncio.create_task(self._loop())
@@ -226,6 +237,11 @@ class MaintenanceService:
             await self.enforce_limits()
             self._last_limits_at = now
             await self.plugin.store.set_meta("last_limits_at", str(now))
+        media_keep = self.media_keep_days
+        media_overdue = now - self._last_media_prune_at >= 86400
+        media_catchup = self._last_media_prune_at == 0 or now - self._last_media_prune_at >= 26 * 3600
+        if media_keep > 0 and media_overdue and (within_window or media_catchup):
+            await self.prune_media_now(trigger="scheduled")
         compact_due = now - self._last_compact_at >= 86400
         compact_catchup = self._last_compact_at > 0 and now - self._last_compact_at >= 26 * 3600
         if self.auto_compact and compact_due and (within_window or compact_catchup):
@@ -311,6 +327,21 @@ class MaintenanceService:
                 "trigger": trigger,
             }
 
+    async def prune_media_now(
+        self, *, days: int | None = None, trigger: str = "manual"
+    ) -> dict[str, Any]:
+        """Delete locally saved media files older than the configured window."""
+        media = getattr(self.plugin, "media", None)
+        if media is None:
+            return {"ok": False, "reason": "media service unavailable"}
+        keep = self.media_keep_days if days is None else max(0, int(days))
+        result = await media.prune(keep_days=keep)
+        now = time.time()
+        self._last_media_prune_at = now
+        await self.plugin.store.set_meta("last_media_prune_at", str(now))
+        result["trigger"] = trigger
+        return result
+
     def _prune_backup_files(self) -> int:
         if not self.backup_dir.exists():
             return 0
@@ -348,9 +379,12 @@ class MaintenanceService:
             "max_db_mb": self.max_db_mb,
             "auto_compact": self.auto_compact,
             "maintenance_hour": self.maintenance_hour,
+            "media_keep_days": self.media_keep_days,
+            "media_dir": str(getattr(getattr(self.plugin, "media", None), "media_dir", "")),
             "last_backup_at": self._last_backup_at,
             "last_prune_at": self._last_prune_at,
             "last_audit_prune_at": self._last_audit_prune_at,
+            "last_media_prune_at": self._last_media_prune_at,
             "backups": files[:20],
             "backup_dir": str(self.backup_dir),
         }

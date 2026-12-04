@@ -4,14 +4,8 @@
     "short_desc": "Persistent raw chat archive with on-demand retrieval",
     "desc": "Raw evidence layer for LivingMemory: persists all chat messages and retrieves original records on demand."
   },
-  "pages": {
-    "原文档案": {
-      "title": "Raw Archive",
-      "description": "Search raw chat messages by session, sender and time."
-    }
-  },
   "views": {
-    "原文档案": {
+    "archive": {
       "title": "Raw Archive",
       "description": "Search raw chat messages by session, sender and time."
     }

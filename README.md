@@ -2,6 +2,26 @@
 
 LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory) 的**配套原文证据层**：持久化全量聊天记录，按需返回原始消息，而不是摘要记忆。
 
+- 当前版本：`0.5.1`，更新日志见 [CHANGELOG.md](./CHANGELOG.md)
+- 兼容 AstrBot `>=4.24.2,<5`（在 AstrBot 4.30.2 上验证）
+
+## 安装与更新
+
+**从仓库安装**：Dashboard → 插件管理 → 从 URL 安装，填 `https://github.com/AcceleratorYue/astrbot_plugin_livingarchive`；或从 [Releases](https://github.com/AcceleratorYue/astrbot_plugin_livingarchive/releases) 下载 `astrbot_plugin_livingarchive-<版本>.zip`，解压到 AstrBot 的 `data/plugins/`（目录名保持 `astrbot_plugin_livingarchive`）。
+
+**更新**：用新版本覆盖插件目录后，在 Dashboard 插件管理里点「重载」即可。插件代码目录（`data/plugins/astrbot_plugin_livingarchive`）与运行数据（`data/plugin_data/astrbot_plugin_livingarchive`）是分开的，覆盖代码不会动到数据库与媒体文件。
+
+首次启动会自动建库并执行 schema 迁移（当前 schema v3），无需手动初始化；重载后在日志中确认 `Plugin astrbot_plugin_livingarchive (x.y.z)`。
+
+## 兼容性
+
+| 组件 | 要求 |
+|---|---|
+| AstrBot | `>=4.24.2,<5`（4.30.x 已验证） |
+| LivingMemory | 可选；2.15.x / 2.16.x 均可，未安装时独立工作 |
+| Embedding Provider | 任意 OpenAI 兼容 embedding；推荐本地 BGE-M3（1024 维） |
+| 数据库 | SQLite（WAL）+ FTS5；当前 schema v3 |
+
 ## 与 LivingMemory 的关系
 
 - **不是 fork，也不是 LivingMemory 的替代品**。LivingMemory 负责记忆抽取、摘要、检索与注入；LivingArchive 只负责保存原始聊天记录，并在需要时提供原文证据。
@@ -12,7 +32,8 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 
 ## 它做什么
 
-- 捕获所有会话的文本消息（群聊中 bot 未被 @ 也记录；图片/语音只记占位符与元数据）；
+- 捕获所有会话的文本消息（群聊中 bot 未被 @ 也记录）；
+- 图片、语音、视频、文件在第一次出现时下载到插件数据目录下的 `media/`，消息内容写入本地路径；默认保留 30 天，过期文件由维护任务清理（旧记录里的历史外链不做补抓）；
 - 跟随 LivingMemory 的群聊黑名单：命中的会话不写入、不建窗口、不 embedding；历史数据保留但所有检索都排除；
 - 跟随 LivingMemory 的 `memory_scope_mode`：
   - `session`：只查当前会话；
@@ -33,8 +54,13 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 使用 AstrBot 插件配置页，主要项：
 
 - `capture.follow_livingmemory_blacklist`：默认 `true`
+- `capture.save_media`：媒体本地落盘，默认 `true`
+- `capture.media_dir`：媒体目录，默认插件数据目录下 `media/`
+- `capture.media_keep_days`：媒体保留天数，默认 `30`；`0` 表示不自动清理
+- `capture.media_max_file_mb`：单个媒体文件上限，默认 `50` MB
+- `capture.media_download_timeout_seconds`：媒体下载超时，默认 `30` 秒
 - `capture.window_size` / `window_overlap`：窗口切分，默认 8 / 2
-- `embedding.provider_id`：留空使用 AstrBot 第一个 Embedding Provider
+- `embedding.provider_id`：当前使用 `local_bge_m3`（本地 BGE-M3，1024 维）；留空则使用 AstrBot 第一个 Embedding Provider
 - `search.top_k`：默认 5
 - `search.vector_candidates`：候选数
 - `search.rrf_k` / `bm25_weight` / `exact_weight` / `vector_weight`：RRF 融合参数
@@ -64,13 +90,14 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 - `/archive backup`：立即备份数据库
 - `/archive compact`：VACUUM 压缩数据库
 - `/archive prune`：按 `storage.retention_days` 清理旧原文并重建窗口
+- `/archive prune-media [days]`：按媒体保留天数清理本地媒体文件，默认读取 `capture.media_keep_days`
 - `/archive import <journal.jsonl> <group_id> [limit] [apply]`：导入旧记录器 journal（默认预检）
 - `/archive rebuild-windows [session_id]`：重建窗口（导入后需要语义检索时用）
 - `/archive rebuild-embeddings`：重置窗口 embedding，后台重建
 
 ## Dashboard
 
-插件会注册一个 AstrBot 插件页面 **原文档案**（入口在 Dashboard 的插件页面列表），支持：
+插件通过 AstrBot 4.30 的 View 规范注册插件页面：入口在 Dashboard 的插件页面列表，显示名为 **原文档案**（View ID 为 `archive`，声明在 `metadata.yaml` 的 `views` 中，页面资源位于 `views/archive/`）。页面支持：
 
 - 按会话、发送者、关键词、时间范围筛选；
 - 点击任意消息展开前后 5 条原文上下文；
@@ -142,7 +169,57 @@ AstrBot 内置 `get_group_message_history` 与 Archive 有部分重叠：
 ## 开发测试
 
 ```bash
+python tests/run_all.py    # 一键跑全部离线回归测试
+```
+
+也可以单独运行某个测试，例如：
+
+```bash
 python tests/smoke_test.py
 ```
 
-smoke test 覆盖：中文 FTS、去重、窗口切分、session/user/global 作用域、黑名单、上下文读取。
+测试覆盖：中文 FTS、去重、窗口切分、session/user/global 作用域、黑名单、上下文读取、媒体落盘与去重、媒体保留期清理、数据库迁移、Dashboard 接口。
+
+## 目录结构
+
+```
+astrbot_plugin_livingarchive/
+├── main.py                 # 插件入口：事件捕获、命令、工具注册、维护调度
+├── metadata.yaml           # 插件元数据与 View 声明
+├── _conf_schema.json       # 配置 schema（Dashboard 配置页渲染）
+├── requirements.txt        # 运行依赖
+├── CHANGELOG.md            # 版本变更（Dashboard / 插件市场读取）
+├── core/
+│   ├── access.py           # 作用域与黑名单策略（跟随 LivingMemory）
+│   ├── config.py           # 配置读取工具
+│   ├── embedding.py        # 窗口 embedding worker
+│   ├── importer.py         # 旧 journal 导入
+│   ├── lm_bridge.py        # 只读访问 LivingMemory 数据库
+│   ├── maintenance.py      # 备份、保留期清理、媒体清理、维护调度
+│   ├── media.py            # 媒体下载、去重、清理
+│   ├── page_api.py         # Dashboard 页面 Web API
+│   ├── persona.py          # 人格解析
+│   ├── search.py           # FTS/向量混合检索
+│   ├── store.py            # SQLite 存储与 schema 迁移
+│   ├── text.py             # 消息内容抽取与工具函数
+│   └── tools.py            # LLM 工具实现
+├── views/archive/          # Dashboard 插件页面（View ID: archive）
+├── .astrbot-plugin/i18n/   # 插件元数据与页面标题的中英文案
+├── scripts/                # 离线脚本：黑名单检查、journal 导入、备份恢复
+└── tests/                  # 离线回归测试
+```
+
+运行数据（数据库、媒体、备份）位于 AstrBot 的 `data/plugin_data/astrbot_plugin_livingarchive/`，不随插件代码提交。
+
+## 隐私与数据保留
+
+- 所有数据只保存在本机 SQLite 数据库与插件数据目录，不发送到任何第三方服务；
+- 检索默认按当前作用域过滤，跨会话/跨用户需要显式配置（跟随 LivingMemory 的 `memory_scope_mode`）；
+- 工具调用审计默认只记录 query 的哈希与结果数，不记录查询原文（`access.log_query_text=false`）；
+- 媒体文件按 `capture.media_keep_days` 自动清理，消息表中的本地路径不会随文件删除而改写（属预期行为）；
+- 卸载插件不会自动删除 `data/plugin_data/astrbot_plugin_livingarchive/`，需要彻底清理时手动删除该目录。
+
+## 许可证
+
+[MIT](./LICENSE)
+

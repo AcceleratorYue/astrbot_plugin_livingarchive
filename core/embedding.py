@@ -165,9 +165,17 @@ class EmbeddingService:
                 if not await self.resolve():
                     await self._sleep(30)
                     continue
-                batch = await self.plugin.store.pending_windows(
-                    max(1, int(cfg(self.plugin.config, "embedding.batch_size", 16)))
+                batch_size = max(1, int(cfg(self.plugin.config, "embedding.batch_size", 16)))
+                # The ONNX model pads every batch to its longest member.  Pull a
+                # larger pending pool and group similar lengths so one long
+                # window does not inflate the cost of 15 short windows.
+                candidates = await self.plugin.store.pending_windows(
+                    max(batch_size * 8, batch_size)
                 )
+                batch = sorted(
+                    candidates,
+                    key=lambda row: len(str(row["window_text"] or "")),
+                )[:batch_size]
                 if not batch:
                     await self._sleep(10)
                     continue
