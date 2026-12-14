@@ -165,7 +165,7 @@ async def test_migration_adds_media_json() -> None:
         columns = {str(item["name"]) for item in row}
         assert "media_json" in columns
         version = (await (await store.connection.execute("PRAGMA user_version")).fetchone())[0]
-        assert int(version) == 3
+        assert int(version) == ArchiveStore.SCHEMA_VERSION
     finally:
         await store.close()
 

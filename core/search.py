@@ -18,6 +18,7 @@ from astrbot.core.provider.provider import RerankProvider
 from .access import LMPolicy
 from .config import cfg
 from .persona import resolve_persona_id
+from .sender import row_sender_label, sender_label
 from .text import (
     fts_match_query,
     format_ts,
@@ -319,6 +320,10 @@ class ArchiveSearch:
                     {
                         "message_id": candidate.message_id,
                         "sender": candidate.sender_name or candidate.sender_id,
+                        "sender_id": candidate.sender_id,
+                        "sender_label": sender_label(
+                            candidate.sender_name, candidate.sender_id
+                        ),
                         "timestamp": format_ts(candidate.timestamp),
                         "content": candidate.content,
                     }
@@ -367,10 +372,15 @@ class ArchiveSearch:
         except Exception:
             platform = ""
         viewer_identity = ""
+        viewer_id = ""
+        try:
+            viewer_id = str(event.get_sender_id() or "")
+        except Exception:
+            viewer_id = ""
         try:
             viewer_identity = policy.identity(
                 platform,
-                str(event.get_sender_id() or ""),
+                viewer_id,
                 str(event.get_sender_name() or ""),
             )
         except Exception:
@@ -430,6 +440,7 @@ class ArchiveSearch:
                     return False
                 return (
                     str(row["sender_identity"] or "") == viewer_identity
+                    or str(row["sender_id"] or "") == viewer_id
                     or str(row["role"] or "") == "assistant"
                 )
             return True
@@ -437,6 +448,16 @@ class ArchiveSearch:
         after_ts = _parse_time_bound(after, end=False)
         before_ts = _parse_time_bound(before, end=True)
         sender_l = sender.strip().casefold()
+        sender_resolution = None
+        sender_ids: set[str] = set()
+        if sender_l:
+            # Resolve once: account ids + every nickname this account has used.
+            try:
+                sender_resolution = await self.plugin.store.resolve_sender(sender)
+                sender_ids = {str(item) for item in sender_resolution.ids}
+            except Exception:
+                sender_resolution = None
+                sender_ids = set()
 
         def matches_filters(row: Any) -> bool:
             ts = float(row["timestamp"] or 0)
@@ -445,6 +466,9 @@ class ArchiveSearch:
             if before_ts is not None and ts > before_ts:
                 return False
             if sender_l:
+                row_id = str(row["sender_id"] or "")
+                if sender_ids:
+                    return row_id in sender_ids
                 candidates = (
                     str(row["sender_name"] or "").casefold(),
                     str(row["sender_id"] or "").casefold(),
@@ -596,14 +620,13 @@ class ArchiveSearch:
             lines = []
             for row in visible_context:
                 ts = format_ts(float(row["timestamp"] or 0))
-                sender_name = row["sender_name"] or row["sender_id"] or "未知"
                 mark = "▶ " if int(row["id"]) == hit.message_id else ""
-                lines.append(f"{mark}[{ts}] {sender_name}: {row['content']}")
+                lines.append(f"{mark}[{ts}] {row_sender_label(row)}: {row['content']}")
             block = "\n".join(lines)
             if hit.aggregated:
                 names = []
                 for item in hit.aggregated:
-                    name = str(item.get("sender") or "未知")
+                    name = str(item.get("sender_label") or item.get("sender") or "未知")
                     if name not in names:
                         names.append(name)
                 block += f"\n（同类重复：{('、'.join(names[:6]))} 等 {len(hit.aggregated)} 条）"
@@ -614,12 +637,16 @@ class ArchiveSearch:
                     "session_id": hit.session_id,
                     "timestamp": format_ts(hit.timestamp),
                     "sender": hit.sender_name or hit.sender_id,
+                    "sender_id": hit.sender_id,
+                    "sender_label": sender_label(hit.sender_name, hit.sender_id),
                     "content": hit.content,
                     "context": [
                         {
                             "message_id": int(row["id"]),
                             "timestamp": format_ts(float(row["timestamp"] or 0)),
                             "sender": row["sender_name"] or row["sender_id"],
+                            "sender_id": str(row["sender_id"] or ""),
+                            "sender_label": row_sender_label(row),
                             "content": row["content"],
                         }
                         for row in visible_context
@@ -634,6 +661,9 @@ class ArchiveSearch:
         header = f"【原文证据｜{effective_mode} 作用域】"
         if cross_session:
             header += " 含跨会话记录"
+        if sender_resolution is not None and sender_resolution.ambiguous:
+            labels = "、".join(ref.label for ref in sender_resolution.refs[:6])
+            header += f"\n（发送者「{sender}」匹配 {len(sender_resolution.ids)} 个账号：{labels}）"
         text = header + "\n\n" + "\n\n".join(blocks)
         max_chars = max(300, int(cfg(self.plugin.config, "search.max_chars", 1500)))
         text = truncate(text, max_chars)
@@ -672,10 +702,15 @@ class ArchiveSearch:
         except Exception:
             platform = ""
         viewer = ""
+        viewer_id = ""
+        try:
+            viewer_id = str(event.get_sender_id() or "")
+        except Exception:
+            viewer_id = ""
         try:
             viewer = policy.identity(
                 platform,
-                str(event.get_sender_id() or ""),
+                viewer_id,
                 str(event.get_sender_name() or ""),
             )
         except Exception:
@@ -712,6 +747,7 @@ class ArchiveSearch:
             if user_cross:
                 return (
                     str(row["sender_identity"] or "") == viewer
+                    or str(row["sender_id"] or "") == viewer_id
                     or str(row["role"] or "") == "assistant"
                 )
             return True
@@ -749,9 +785,33 @@ class ArchiveSearch:
             sender=sender,
         )
         visible_rows = [row for row in rows if scope["visible"](row)]
-        senders = Counter(
-            str(row["sender_name"] or row["sender_id"] or "未知") for row in visible_rows
-        )
+        # Aggregate by canonical account id: nickname changes must not split a
+        # sender, and shared nicknames must not merge different accounts.
+        sender_stats: dict[str, dict[str, Any]] = {}
+        for row in visible_rows:
+            sid = str(row["sender_id"] or "")
+            key = sid or f"name:{row['sender_name'] or '未知'}"
+            entry = sender_stats.setdefault(
+                key,
+                {
+                    "sender_id": sid,
+                    "label": row_sender_label(row),
+                    "name": str(row["sender_name"] or ""),
+                    "count": 0,
+                    "names": set(),
+                    "last_ts": 0.0,
+                },
+            )
+            entry["count"] += 1
+            name = str(row["sender_name"] or "")
+            if name:
+                entry["names"].add(name)
+            ts = float(row["timestamp"] or 0)
+            if ts >= float(entry["last_ts"]):
+                entry["last_ts"] = ts
+                entry["label"] = row_sender_label(row)
+                entry["name"] = name
+        senders = Counter({key: int(entry["count"]) for key, entry in sender_stats.items()})
         roles = Counter(str(row["role"] or "user") for row in visible_rows)
         first = visible_rows[0] if visible_rows else None
         last = visible_rows[-1] if visible_rows else None
@@ -771,6 +831,14 @@ class ArchiveSearch:
                 {"bucket": key, "count": counts.get(key, 0)}
                 for key in sorted(counts)
             ]
+        sender_match: dict[str, Any] | None = None
+        if sender:
+            try:
+                sender_match = (
+                    await self.plugin.store.resolve_sender(sender)
+                ).to_dict()
+            except Exception:
+                sender_match = None
         return {
             "ok": True,
             "session_id": scope["session_id"],
@@ -778,6 +846,7 @@ class ArchiveSearch:
             "after": after,
             "before": before,
             "sender": sender,
+            "sender_match": sender_match,
             "bucket": bucket_name if bucket_name in ("hour", "day") else "",
             "total": len(visible_rows),
             "archive_total": int(session_counts.get(scope["session_id"], 0)),
@@ -785,7 +854,14 @@ class ArchiveSearch:
             "last": format_ts(float(last["timestamp"])) if last else "",
             "unique_senders": len(senders),
             "top_senders": [
-                {"sender": name, "count": count} for name, count in senders.most_common(10)
+                {
+                    "sender": sender_stats[key]["name"] or sender_stats[key]["label"],
+                    "sender_id": sender_stats[key]["sender_id"],
+                    "label": sender_stats[key]["label"],
+                    "count": count,
+                    "names": sorted(sender_stats[key]["names"]),
+                }
+                for key, count in senders.most_common(10)
             ],
             "roles": dict(roles),
             "characters": sum(len(str(row["content"] or "")) for row in visible_rows),
@@ -827,6 +903,8 @@ class ArchiveSearch:
                 "timestamp": format_ts(float(row["timestamp"] or 0)),
                 "role": str(row["role"] or "user"),
                 "sender": str(row["sender_name"] or row["sender_id"] or "未知"),
+                "sender_id": str(row["sender_id"] or ""),
+                "sender_label": row_sender_label(row),
                 "content": str(row["content"] or ""),
             }
             for row in subset
@@ -875,10 +953,15 @@ class ArchiveSearch:
         except Exception:
             platform = ""
         viewer_identity = ""
+        viewer_id = ""
+        try:
+            viewer_id = str(event.get_sender_id() or "")
+        except Exception:
+            viewer_id = ""
         try:
             viewer_identity = policy.identity(
                 platform,
-                str(event.get_sender_id() or ""),
+                viewer_id,
                 str(event.get_sender_name() or ""),
             )
         except Exception:
@@ -924,6 +1007,7 @@ class ArchiveSearch:
                     return False
                 return (
                     str(item["sender_identity"] or "") == viewer_identity
+                    or str(item["sender_id"] or "") == viewer_id
                     or str(item["role"] or "") == "assistant"
                 )
             return True
@@ -939,7 +1023,7 @@ class ArchiveSearch:
         visible_context = [item for item in context_rows if visible(item)]
         lines = [
             f"[{format_ts(float(item['timestamp'] or 0))}] "
-            f"{item['sender_name'] or item['sender_id'] or '未知'}: {item['content']}"
+            f"{row_sender_label(item)}: {item['content']}"
             for item in visible_context
         ]
         text = f"【原文记录｜{effective_mode} 作用域】\n" + "\n".join(lines)
@@ -953,6 +1037,8 @@ class ArchiveSearch:
                     "session_id": row["session_id"],
                     "timestamp": format_ts(float(row["timestamp"] or 0)),
                     "sender": row["sender_name"] or row["sender_id"],
+                    "sender_id": str(row["sender_id"] or ""),
+                    "sender_label": row_sender_label(row),
                     "content": row["content"],
                 }
             ],

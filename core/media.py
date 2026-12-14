@@ -31,6 +31,9 @@ class MediaService:
         self.plugin = plugin
         self.data_dir = Path(str(getattr(plugin, "data_dir", ""))).resolve()
         self._warned: set[str] = set()
+        # sha[:24] -> 已有媒体文件路径（跨天/跨会话同内容复用，首次使用时惰性扫描建立）
+        self._blob_index: dict[str, str] | None = None
+        self._index_lock = asyncio.Lock()
 
     # ------------------------------------------------------------------ config
     @property
@@ -209,6 +212,40 @@ class MediaService:
             "file": ".bin",
         }.get(kind, ".bin")
 
+    @staticmethod
+    def _is_blob_name(path: Path) -> bool:
+        stem = path.stem
+        return len(stem) == 24 and all(ch in "0123456789abcdef" for ch in stem.lower())
+
+    def _build_blob_index(self) -> dict[str, str]:
+        """扫描 media 目录，按 sha 前缀建立「内容 → 现有文件」索引。"""
+        index: dict[str, str] = {}
+        root = self.media_dir
+        if not root.exists():
+            return index
+        for path in root.rglob("*"):
+            try:
+                if not path.is_file() or not self._is_blob_name(path):
+                    continue
+            except OSError:
+                continue
+            index.setdefault(path.stem.lower(), str(path.resolve()))
+        return index
+
+    async def _get_blob(self, sha24: str) -> Path | None:
+        if self._blob_index is None:
+            async with self._index_lock:
+                if self._blob_index is None:
+                    self._blob_index = await asyncio.to_thread(self._build_blob_index)
+        rel = self._blob_index.get(sha24.lower())
+        if not rel:
+            return None
+        path = Path(rel)
+        try:
+            return path if path.is_file() else None
+        except OSError:
+            return None
+
     async def _store_file(self, source: Path, kind: str, component: Any) -> dict[str, Any] | None:
         try:
             if not source.exists() or not source.is_file():
@@ -225,17 +262,34 @@ class MediaService:
                 return None
             sha = await asyncio.to_thread(self._sha256, source)
             suffix = self._suffix(component, kind, str(source))
-            day = time.strftime("%Y/%m/%d", time.localtime())
-            dest = self.media_dir / day / f"{sha[:24]}{suffix}"
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            if not dest.exists() or dest.stat().st_size != size:
-                await asyncio.to_thread(shutil.copyfile, source, dest)
-                now = time.time()
+            now = time.time()
+            # 跨天/跨会话同内容复用：先按 sha 找已有文件；复用则刷新 mtime（保留期重新计时）
+            existing = await self._get_blob(sha[:24])
+            reused = False
+            if existing is not None:
                 try:
-                    os.utime(dest, (now, now))
+                    reused = existing.stat().st_size == size
+                except OSError:
+                    reused = False
+            if reused and existing is not None:
+                dest = existing
+                try:
+                    await asyncio.to_thread(os.utime, dest, (now, now))
                 except OSError:
                     pass
-            now = time.time()
+            else:
+                day = time.strftime("%Y/%m/%d", time.localtime(now))
+                dest = self.media_dir / day / f"{sha[:24]}{suffix}"
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if not dest.exists() or dest.stat().st_size != size:
+                    await asyncio.to_thread(shutil.copyfile, source, dest)
+                    try:
+                        os.utime(dest, (now, now))
+                    except OSError:
+                        pass
+            if self._blob_index is None:
+                self._blob_index = await asyncio.to_thread(self._build_blob_index)
+            self._blob_index[sha[:24].lower()] = str(dest.resolve())
             expires_at = now + self.keep_days * 86400 if self.keep_days > 0 else 0.0
             try:
                 rel_path = str(dest.relative_to(self.data_dir))
@@ -273,6 +327,13 @@ class MediaService:
     # ------------------------------------------------------------------ retention
     async def prune(self, *, keep_days: int | None = None) -> dict[str, Any]:
         days = self.keep_days if keep_days is None else max(0, int(keep_days))
+        result = await asyncio.to_thread(self._prune_sync, days)
+        if result.get("removed"):
+            # 文件已删除，下次保存时重新扫描建立内容索引
+            self._blob_index = None
+        return result
+
+    def _prune_sync(self, days: int) -> dict[str, Any]:
         if days <= 0:
             return {"ok": True, "removed": 0, "bytes": 0, "reason": "media retention disabled"}
         root = self.media_dir

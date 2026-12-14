@@ -25,6 +25,8 @@ class EmbeddingService:
         self._paused = asyncio.Event()
         self._last_error_log = 0.0
         self._last_resolve = 0.0
+        # 仅在 provider/模型/维度变化时打印“已就绪”，避免每 5 分钟刷一条 INFO
+        self._logged_signature: tuple[str, int] | None = None
 
     @property
     def enabled(self) -> bool:
@@ -50,6 +52,7 @@ class EmbeddingService:
             provider = None
         if not isinstance(provider, EmbeddingProvider):
             self.provider = None
+            self._logged_signature = None
             now = time.time()
             if now - self._last_error_log > 300:
                 self._last_error_log = now
@@ -71,9 +74,16 @@ class EmbeddingService:
             self.dim = int(provider.get_dim() or 0)
         except Exception:
             self.dim = 0
-        logger.info(
-            f"[LivingArchive] Embedding Provider 已就绪: {self.model} (dim={self.dim or 'unknown'})"
-        )
+        signature = (self.model, self.dim)
+        if signature != self._logged_signature:
+            self._logged_signature = signature
+            logger.info(
+                f"[LivingArchive] Embedding Provider 已就绪: {self.model} (dim={self.dim or 'unknown'})"
+            )
+        else:
+            logger.debug(
+                f"[LivingArchive] Embedding Provider 复核通过: {self.model} (dim={self.dim or 'unknown'})"
+            )
         return True
 
     async def embed_texts(self, texts: list[str]) -> list[list[float]]:

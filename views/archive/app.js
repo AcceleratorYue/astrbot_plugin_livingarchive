@@ -190,6 +190,23 @@
     if (current) select.value = current;
   }
 
+  async function loadSenderOptions() {
+    try {
+      const data = await apiGet("senders", { limit: 50 });
+      const items = data.items || [];
+      const list = $("sender-options");
+      if (!list) return;
+      list.innerHTML = items.map((item) => {
+        const label = item.label || item.display_name || item.sender_id;
+        const names = (item.names || []).filter((name) => name && name !== item.display_name);
+        const hint = names.length ? `（旧称 ${names.slice(0, 2).join("、")}）` : "";
+        return `<option value="${esc(item.sender_id)}">${esc(label + hint)}</option>`;
+      }).join("");
+    } catch (error) {
+      /* autocomplete is best-effort */
+    }
+  }
+
   function filters() {
     return {
       q: $("f-query").value.trim(),
@@ -210,7 +227,7 @@
       <tr data-id="${item.id}">
         <td class="col-time">${esc(item.time)}</td>
         <td class="col-session">${esc(item.group_id || item.session_id)}</td>
-        <td class="col-sender">${esc(item.sender_name || item.sender_id)}</td>
+        <td class="col-sender">${esc(item.sender_label || item.sender_name || item.sender_id)}</td>
         <td class="col-role">${esc(item.role)}</td>
         <td class="content">${esc(item.content)}</td>
       </tr>
@@ -255,10 +272,10 @@
     try {
       const data = await apiGet("messages/detail", { id, before: 5, after: 5 });
       const target = data.target || {};
-      $("detail-meta").textContent = `${target.time} · ${target.sender_name || target.sender_id} · ${target.session_id}`;
+      $("detail-meta").textContent = `${target.time} · ${target.sender_label || target.sender_name || target.sender_id} · ${target.session_id}`;
       $("detail-body").innerHTML = (data.context || []).map((item) => `
         <div class="msg ${item.id === target.id ? "target" : ""}">
-          <div class="head">${esc(item.time)} · ${esc(item.sender_name || item.sender_id)} · #${item.id}</div>
+          <div class="head">${esc(item.time)} · ${esc(item.sender_label || item.sender_name || item.sender_id)} · #${item.id}</div>
           <div class="body">${esc(item.content)}</div>
         </div>
       `).join("");
@@ -276,10 +293,10 @@
       let mime;
       let ext;
       if (format === "csv") {
-        const header = ["id", "time", "session_id", "sender_name", "role", "content"];
+        const header = ["id", "time", "session_id", "sender_name", "sender_id", "role", "content"];
         const lines = [header.join(",")];
         for (const item of items) {
-          const cells = [item.id, item.time, item.session_id, item.sender_name || item.sender_id, item.role, item.content]
+          const cells = [item.id, item.time, item.session_id, item.sender_name || item.sender_id, item.sender_id, item.role, item.content]
             .map((v) => `"${String(v ?? "").replace(/"/g, '""')}"`);
           lines.push(cells.join(","));
         }
@@ -333,7 +350,7 @@
         `末条: ${data.last || "—"}`,
         `唯一发送者: ${data.unique_senders}`,
         `角色: ${JSON.stringify(data.roles)}`,
-        `Top 发送者: ${(data.top_senders || []).map((x) => `${x.sender}(${x.count})`).join("、")}`,
+        `Top 发送者: ${(data.top_senders || []).map((x) => `${x.label || x.sender}(${x.count})`).join("、")}`,
         ...(data.buckets && data.buckets.length
           ? ["", "分桶:", ...data.buckets.map((b) => `${b.bucket}: ${b.count}`)]
           : []),
@@ -353,7 +370,7 @@
       const data = await apiGet("range/messages", { ...params, limit: 100, offset: 0 });
       $("range-status").textContent = `${data.total} 条，显示 ${data.returned} 条${data.has_more ? "（还有更多）" : ""}`;
       $("range-output").textContent = (data.messages || [])
-        .map((item) => `[${item.timestamp}] ${item.sender}: ${item.content}`)
+        .map((item) => `[${item.timestamp}] ${item.sender_label || item.sender}: ${item.content}`)
         .join("\n") || "该时段没有消息。";
     } catch (error) {
       $("range-status").textContent = "失败：" + error.message;
@@ -405,10 +422,10 @@
         `关键事实: ${(data.key_facts || []).join("；")}`,
         "",
         "— LivingMemory 源窗口 —",
-        ...(data.source || []).map((item) => `${item.sender_name || item.role}: ${item.content}`),
+        ...(data.source || []).map((item) => `${item.sender_label || item.sender_name || item.role}: ${item.content}`),
         "",
         "— Archive 原文匹配 —",
-        ...(data.archive || []).map((item) => `${item.sender_name || item.role}: ${item.content}`),
+        ...(data.archive || []).map((item) => `${item.sender_label || item.sender_name || item.role}: ${item.content}`),
       ];
       $("v-output").textContent = lines.join("\n");
     } catch (error) {
@@ -432,6 +449,7 @@
       toast(`恢复完成：${data.restored}；完整性 ${checks.integrity}，消息 ${checks.messages}，FTS ${checks.fts}`);
       await loadStats();
       await loadSessions();
+      await loadSenderOptions();
       await search(true);
     } catch (error) {
       toast("恢复失败：" + error.message);

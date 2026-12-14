@@ -81,7 +81,8 @@
           <select id="f-session"><option value="">全部会话</option></select>
         </label>
         <label>发送者
-          <input id="f-sender" type="text" placeholder="昵称 / QQ 号" />
+          <input id="f-sender" type="text" list="sender-options" placeholder="昵称 / QQ 号（按账号归并）" />
+          <datalist id="sender-options"></datalist>
         </label>
         <label>关键词
           <input id="f-query" type="text" placeholder="原话 / 人名 / 关键词" />

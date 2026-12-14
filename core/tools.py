@@ -33,7 +33,7 @@ class ArchiveSearchTool(FunctionTool[AstrAgentContext]):
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "检索关键词；人名、昵称、QQ 号、引号短语、日期都可以。",
+                    "description": "检索关键词；人名、昵称、QQ 号、引号短语、日期都可以。结果里的发送者会显示成\"昵称（QQ:账号）\"。",
                 },
                 "limit": {
                     "type": "integer",
@@ -42,7 +42,7 @@ class ArchiveSearchTool(FunctionTool[AstrAgentContext]):
                 },
                 "sender": {
                     "type": "string",
-                    "description": "可选：按发送者昵称或 ID 过滤。",
+                    "description": "可选：按发送者过滤。填 QQ 号最稳；填昵称会解析到对应账号，把该账号改过的所有昵称下的消息一起返回（同名账号会分别匹配）。",
                     "default": "",
                 },
                 "after": {
@@ -252,7 +252,7 @@ class ArchiveStatsTool(FunctionTool[AstrAgentContext]):
                 },
                 "sender": {
                     "type": "string",
-                    "description": "可选：按发送者过滤统计。",
+                    "description": "可选：按发送者过滤统计。填 QQ 号最稳；填昵称会按账号归并，同一账号的历次昵称都算，重名账号会分别计入。",
                     "default": "",
                 },
                 "bucket": {

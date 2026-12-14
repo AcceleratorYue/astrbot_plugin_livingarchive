@@ -2,7 +2,7 @@
 
 LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory) 的**配套原文证据层**：持久化全量聊天记录，按需返回原始消息，而不是摘要记忆。
 
-- 当前版本：`0.5.1`，更新日志见 [CHANGELOG.md](./CHANGELOG.md)
+- 当前版本：`0.5.2`，更新日志见 [CHANGELOG.md](./CHANGELOG.md)
 - 兼容 AstrBot `>=4.24.2,<5`（在 AstrBot 4.30.2 上验证）
 
 ## 安装与更新
@@ -34,6 +34,8 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 
 - 捕获所有会话的文本消息（群聊中 bot 未被 @ 也记录）；
 - 图片、语音、视频、文件在第一次出现时下载到插件数据目录下的 `media/`，消息内容写入本地路径；默认保留 30 天，过期文件由维护任务清理（旧记录里的历史外链不做补抓）；
+- 相同内容跨天/跨会话复用已有媒体文件并刷新 mtime（保留期按最近一次引用重新计时），不会在多个日期目录重复落盘；
+- 唤醒消息的用户回合只捕获一次（采集过滤器与 `on_llm_request` 去重），避免媒体重复下载；
 - 跟随 LivingMemory 的群聊黑名单：命中的会话不写入、不建窗口、不 embedding；历史数据保留但所有检索都排除；
 - 跟随 LivingMemory 的 `memory_scope_mode`：
   - `session`：只查当前会话；
@@ -48,6 +50,17 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 - 不生成摘要、不做记忆衰减/归档/合并（这些仍由 LivingMemory 负责）；
 - 不替代现有 `record_group_chat*.py` 记录器；Archive 从安装后实时捕获，旧历史仍在原记录器中；
 - 不自动把原文塞进每轮上下文。
+
+## 发送者身份（QQ 号与昵称）
+
+- **身份主键是平台账号 ID（QQ 号）**：每条消息同时保存 `sender_id`（QQ 号）、`sender_name`（当时的群昵称）和 `sender_identity`；展示与检索以账号为准，昵称只是显示名。
+- **改昵称自动归并**：插件维护 `archive_senders`（账号 → 最新昵称、消息数、首末时间）与 `archive_sender_names`（每个历史昵称的使用时间跨度）。按新昵称、旧昵称或 QQ 号筛选，都会先解析到账号，再取该账号的全部消息，不会因为改名把一个人拆成两个人。
+- **同名账号分开**：昵称重名时按账号分别匹配；搜索结果会注明「该昵称匹配 N 个账号」并列出各自的「昵称（QQ:账号）」，不会混淆。
+- **显示格式**：Dashboard、导出、LLM 工具结果统一为 `昵称（QQ:123456）`；CSV 导出包含 `sender_id` 列。
+- **相关命令**：
+  - `/archive sender <QQ号或昵称>`：查看账号身份、消息量与昵称历史（同名时列出所有匹配账号）；
+  - `/archive rebuild-senders`：从消息表重建发送者身份表（清理旧消息后也可手动重建）。
+- **迁移**：schema v4 启动时自动建立身份表并从历史消息回填；只需要消息里存在 `sender_id`（安装后捕获的消息都有），早期导入且没有账号 ID 的数据会保留"仅昵称"显示，不参与归并。
 
 ## 配置
 
@@ -94,6 +107,8 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 - `/archive import <journal.jsonl> <group_id> [limit] [apply]`：导入旧记录器 journal（默认预检）
 - `/archive rebuild-windows [session_id]`：重建窗口（导入后需要语义检索时用）
 - `/archive rebuild-embeddings`：重置窗口 embedding，后台重建
+- `/archive sender <QQ号或昵称>`：查看发送者账号、消息量与昵称历史（同名账号分别列出）
+- `/archive rebuild-senders`：从消息表重建发送者身份表
 
 ## Dashboard
 
@@ -101,7 +116,8 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 
 - 按会话、发送者、关键词、时间范围筛选；
 - 点击任意消息展开前后 5 条原文上下文；
-- 导出 JSON / CSV；
+- 发送者列与详情显示「昵称（QQ:账号）」，发送者筛选项支持昵称/QQ 号自动补全，改过昵称的账号会合并展示；
+- 导出 JSON / CSV（CSV 含 `sender_id` 列）；
 - 查看消息、会话、窗口、embedding、DB、黑名单、保留状态；
 - 查看工具调用审计（调用者、会话、作用域、结果数、耗时、错误），支持筛选、翻页和 CSV 导出；
 - 直接编辑保留期、备份保留天数、维护小时、审计保留期、消息/DB 上限与自动备份；
@@ -216,7 +232,7 @@ astrbot_plugin_livingarchive/
 - 所有数据只保存在本机 SQLite 数据库与插件数据目录，不发送到任何第三方服务；
 - 检索默认按当前作用域过滤，跨会话/跨用户需要显式配置（跟随 LivingMemory 的 `memory_scope_mode`）；
 - 工具调用审计默认只记录 query 的哈希与结果数，不记录查询原文（`access.log_query_text=false`）；
-- 媒体文件按 `capture.media_keep_days` 自动清理，消息表中的本地路径不会随文件删除而改写（属预期行为）；
+- 媒体文件按 `capture.media_keep_days` 自动清理，消息表中的本地路径不会随文件删除而改写（属预期行为）；清理扫描/删除在后台线程执行，不阻塞事件循环；
 - 卸载插件不会自动删除 `data/plugin_data/astrbot_plugin_livingarchive/`，需要彻底清理时手动删除该目录。
 
 ## 许可证

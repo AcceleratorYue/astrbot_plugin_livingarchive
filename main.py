@@ -36,6 +36,7 @@ from .core.media import MediaService
 from .core.page_api import ArchivePageApi
 from .core.persona import resolve_persona_id
 from .core.search import ArchiveSearch
+from .core.sender import row_sender_label
 from .core.store import ArchiveStore
 from .core.text import (
     component_type,
@@ -118,6 +119,8 @@ class LivingArchivePlugin(Star):
         self.page_api.register_routes()
         self._capture_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._tasks: set[asyncio.Task] = set()
+        # 最近已调度的用户消息捕获键（umo|message_id）：filter 与 on_llm_request 去重
+        self._recent_capture_keys: dict[str, float] = {}
         self._writer_task: asyncio.Task | None = None
         self._partial_task: asyncio.Task | None = None
         self._initialized = False
@@ -238,6 +241,42 @@ class LivingArchivePlugin(Star):
             pass
         if self._skip_event(event):
             return
+        # 同一事件会被 ArchiveCaptureFilter（全量消息）与 on_llm_request（唤醒消息）
+        # 各调度一次；这里按事件 extra + (umo, message_id) 去重，避免媒体重复下载/重复建行。
+        if role == "user":
+            try:
+                mid = str(getattr(event.message_obj, "message_id", "") or "")
+                umo = str(event.unified_msg_origin or "")
+                already = bool(event.get_extra("_archive_user_capture_scheduled"))
+            except Exception:
+                mid = umo = ""
+                already = False
+            if already:
+                return
+            if mid:
+                now = time.time()
+                ttl = 120.0
+                key = f"{umo}|{mid}"
+                recent = getattr(self, "_recent_capture_keys", None)
+                if recent is None:
+                    recent = {}
+                    self._recent_capture_keys = recent
+                seen = recent.get(key)
+                if seen is not None and now - seen <= ttl:
+                    try:
+                        event.set_extra("_archive_user_capture_scheduled", True)
+                    except Exception:
+                        pass
+                    return
+                if len(recent) > 1024:
+                    cutoff = now - ttl
+                    for stale in [k for k, v in recent.items() if v < cutoff]:
+                        recent.pop(stale, None)
+                recent[key] = now
+            try:
+                event.set_extra("_archive_user_capture_scheduled", True)
+            except Exception:
+                pass
         self._track(self._capture_event(event, role=role, resp=resp))
     def _skip_event(self, event: AstrMessageEvent) -> bool:
         try:
@@ -921,21 +960,40 @@ class LivingArchivePlugin(Star):
         if not result.get("ok"):
             yield event.plain_result(f"统计失败：{result.get('error')}")
             return
-        yield event.plain_result(
+        lines = [
             f"当前会话消息数：{result.get('total')} 条"
-            f"（归档总计 {result.get('archive_total')} 条）\n"
-            f"时间范围：{result.get('first') or '不限'} ~ {result.get('last') or '不限'}\n"
-            f"唯一发送者：{result.get('unique_senders')}；角色：{result.get('roles')}"
-            + (
-                "\nTop 发送者："
-                + "、".join(
-                    f"{item['sender']}({item['count']})"
-                    for item in (result.get("top_senders") or [])[:5]
+            f"（归档总计 {result.get('archive_total')} 条）",
+            f"时间范围：{result.get('first') or '不限'} ~ {result.get('last') or '不限'}",
+            f"唯一发送者：{result.get('unique_senders')}；角色：{result.get('roles')}",
+        ]
+        sender_match = result.get("sender_match") or {}
+        if sender and sender_match.get("ids"):
+            refs = sender_match.get("refs") or []
+            if sender_match.get("ambiguous"):
+                lines.append(
+                    f"发送者筛选「{sender}」匹配 {len(sender_match['ids'])} 个账号："
+                    + "、".join(
+                        str(ref.get("label") or ref.get("sender_id")) for ref in refs[:6]
+                    )
                 )
-                if result.get("top_senders")
-                else ""
+            else:
+                refs0 = refs[0] if refs else {}
+                names = [name for name in (refs0.get("names") or []) if name]
+                extra = f"，历史昵称 {len(names)} 个" if len(names) > 1 else ""
+                lines.append(
+                    f"发送者筛选：{refs0.get('label') or sender}"
+                    f"（{refs0.get('message_count', 0)} 条{extra}）"
+                )
+        top_senders = result.get("top_senders") or []
+        if top_senders:
+            lines.append(
+                "Top 发送者："
+                + "、".join(
+                    f"{item.get('label') or item.get('sender')}({item.get('count')})"
+                    for item in top_senders[:5]
+                )
             )
-        )
+        yield event.plain_result("\n".join(lines))
 
     @permission_type(PermissionType.ADMIN)
     @archive.command("check-blacklist")
@@ -997,9 +1055,13 @@ class LivingArchivePlugin(Star):
             f"事实命中: {result.get('fact_hits')}/{result.get('fact_total')}",
         ]
         for item in (result.get("source") or [])[:6]:
-            lines.append(f"[LM] {item.get('sender_name') or item.get('role')}: {str(item.get('content') or '')[:180]}")
+            lines.append(
+                f"[LM] {row_sender_label(item)}: {str(item.get('content') or '')[:180]}"
+            )
         for item in (result.get("archive") or [])[:6]:
-            lines.append(f"[Archive] {item.get('sender_name') or item.get('role')}: {str(item.get('content') or '')[:180]}")
+            lines.append(
+                f"[Archive] {row_sender_label(item)}: {str(item.get('content') or '')[:180]}"
+            )
         yield event.plain_result("\n".join(lines))
 
     @permission_type(PermissionType.ADMIN)
@@ -1140,6 +1202,57 @@ class LivingArchivePlugin(Star):
         yield event.plain_result(
             f"媒体清理完成：删除 {result.get('removed', 0)} 个文件，"
             f"释放 {size:.2f} MB；保留天数 {result.get('keep_days')}。"
+        )
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("sender")
+    async def archive_sender(
+        self, event: AstrMessageEvent, keyword: str = ""
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        target = (keyword or "").strip()
+        if not target:
+            yield event.plain_result(
+                "用法：/archive sender <QQ号或昵称>\n"
+                "按 QQ 号归并发送者：同名账号分开显示，改过昵称的账号列出全部历史昵称。"
+            )
+            return
+        result = await self.store.sender_history(target)
+        if not result.get("ids"):
+            yield event.plain_result(f"未找到发送者：{target}")
+            return
+        lines = []
+        if len(result["ids"]) > 1:
+            lines.append(f"「{target}」对应 {len(result['ids'])} 个账号（昵称重名）：")
+        for ref in result.get("refs") or []:
+            span = ""
+            if ref.get("first_ts"):
+                span = (
+                    f" · {format_ts(float(ref['first_ts']))}"
+                    f" ~ {format_ts(float(ref['last_ts']))}"
+                )
+            lines.append(
+                f"{ref.get('label')} · {ref.get('message_count', 0)} 条{span}"
+            )
+            names = [name for name in (ref.get("names") or []) if name]
+            if len(names) > 1:
+                lines.append("  昵称历史：" + "、".join(names))
+        yield event.plain_result("\n".join(lines))
+
+    @permission_type(PermissionType.ADMIN)
+    @archive.command("rebuild-senders")
+    async def archive_rebuild_senders(
+        self, event: AstrMessageEvent
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        if not self._initialized:
+            yield event.plain_result("LivingArchive 尚未初始化完成")
+            return
+        result = await self.store.rebuild_sender_registry()
+        yield event.plain_result(
+            f"发送者身份表已重建：{result.get('senders', 0)} 个账号，"
+            f"{result.get('names', 0)} 条昵称记录。"
         )
 
     @permission_type(PermissionType.ADMIN)

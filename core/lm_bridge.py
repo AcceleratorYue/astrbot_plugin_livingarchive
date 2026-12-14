@@ -94,7 +94,7 @@ class LivingMemoryBridge:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
-                SELECT id, role, sender_name, content, timestamp
+                SELECT id, role, sender_id, sender_name, content, timestamp
                 FROM messages
                 WHERE session_id = ?
                 ORDER BY id
@@ -125,7 +125,7 @@ class LivingMemoryBridge:
             conn.row_factory = sqlite3.Row
             rows = conn.execute(
                 """
-                SELECT id, role, sender_name, content, timestamp
+                SELECT id, role, sender_id, sender_name, content, timestamp
                 FROM archive_messages
                 WHERE session_id = ? AND timestamp BETWEEN ? AND ?
                 ORDER BY timestamp, id

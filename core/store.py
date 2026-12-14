@@ -10,6 +10,11 @@ from typing import Any, Iterable
 
 import aiosqlite
 
+from .sender import (
+    SenderRef,
+    SenderResolution,
+    parse_identifier,
+)
 from .text import fts_index_text, fts_match_query
 
 
@@ -43,6 +48,8 @@ CREATE INDEX IF NOT EXISTS idx_archive_sender
     ON archive_messages(sender_identity, timestamp);
 CREATE INDEX IF NOT EXISTS idx_archive_message_id
     ON archive_messages(platform, message_id);
+CREATE INDEX IF NOT EXISTS idx_archive_sender_account
+    ON archive_messages(platform, sender_id, timestamp);
 
 CREATE TABLE IF NOT EXISTS archive_sessions (
     session_id TEXT PRIMARY KEY,
@@ -117,6 +124,38 @@ CREATE TABLE IF NOT EXISTS archive_meta (
     value TEXT NOT NULL DEFAULT ''
 );
 
+-- Canonical sender registry: one row per platform account. Nicknames are
+-- display aliases only; account ids are the stable identity.
+CREATE TABLE IF NOT EXISTS archive_senders (
+    platform TEXT NOT NULL DEFAULT '',
+    sender_id TEXT NOT NULL,
+    display_name TEXT NOT NULL DEFAULT '',
+    first_ts REAL NOT NULL DEFAULT 0,
+    last_ts REAL NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    is_bot INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform, sender_id)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_senders_last
+    ON archive_senders(last_ts);
+CREATE INDEX IF NOT EXISTS idx_archive_senders_count
+    ON archive_senders(message_count);
+
+-- Every nickname an account has used, with the time span it was seen.
+CREATE TABLE IF NOT EXISTS archive_sender_names (
+    platform TEXT NOT NULL DEFAULT '',
+    sender_id TEXT NOT NULL,
+    sender_name TEXT NOT NULL,
+    first_ts REAL NOT NULL DEFAULT 0,
+    last_ts REAL NOT NULL DEFAULT 0,
+    message_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (platform, sender_id, sender_name)
+);
+CREATE INDEX IF NOT EXISTS idx_archive_sender_names_name
+    ON archive_sender_names(sender_name COLLATE NOCASE);
+CREATE INDEX IF NOT EXISTS idx_archive_sender_names_id
+    ON archive_sender_names(platform, sender_id);
+
 CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(
     fts_text,
     sender_name,
@@ -126,7 +165,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(
 
 
 class ArchiveStore:
-    SCHEMA_VERSION = 3
+    SCHEMA_VERSION = 4
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
@@ -152,6 +191,7 @@ class ArchiveStore:
             (1, self._migrate_v1),
             (2, self._migrate_v2),
             (3, self._migrate_v3),
+            (4, self._migrate_v4),
         )
         for version, migration in migrations:
             if current < version:
@@ -200,6 +240,74 @@ class ArchiveStore:
                 "ALTER TABLE archive_messages ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'"
             )
 
+    @staticmethod
+    async def _migrate_v4(conn: aiosqlite.Connection) -> None:
+        """Build the canonical sender registry from existing messages.
+
+        Stored data already carries ``sender_id``/``sender_name``; this migration
+        only materialises the account-level identity (plus its nickname history)
+        so filters and statistics stop relying on the nickname alone.
+        """
+        await ArchiveStore._rebuild_sender_registry(conn)
+
+    @staticmethod
+    async def _rebuild_sender_registry(conn: aiosqlite.Connection) -> dict[str, int]:
+        """Rebuild both sender tables from ``archive_messages`` (idempotent)."""
+        await conn.execute("DELETE FROM archive_senders")
+        await conn.execute("DELETE FROM archive_sender_names")
+        await conn.execute(
+            """
+            INSERT INTO archive_senders
+                (platform, sender_id, display_name, first_ts, last_ts, message_count, is_bot)
+            SELECT m.platform,
+                   m.sender_id,
+                   '',
+                   MIN(m.timestamp),
+                   MAX(m.timestamp),
+                   COUNT(*),
+                   CASE WHEN MAX(CASE WHEN m.sender_identity LIKE 'bot%' THEN 1 ELSE 0 END) = 1
+                        THEN 1 ELSE 0 END
+            FROM archive_messages m
+            WHERE m.sender_id <> ''
+            GROUP BY m.platform, m.sender_id
+            """
+        )
+        await conn.execute(
+            """
+            INSERT INTO archive_sender_names
+                (platform, sender_id, sender_name, first_ts, last_ts, message_count)
+            SELECT m.platform,
+                   m.sender_id,
+                   m.sender_name,
+                   MIN(m.timestamp),
+                   MAX(m.timestamp),
+                   COUNT(*)
+            FROM archive_messages m
+            WHERE m.sender_id <> '' AND m.sender_name <> ''
+            GROUP BY m.platform, m.sender_id, m.sender_name
+            """
+        )
+        # Latest nickname wins as the display name; ties keep the busiest one.
+        await conn.execute(
+            """
+            UPDATE archive_senders SET display_name = COALESCE((
+                SELECT n.sender_name
+                FROM archive_sender_names n
+                WHERE n.platform = archive_senders.platform
+                  AND n.sender_id = archive_senders.sender_id
+                ORDER BY n.last_ts DESC, n.message_count DESC
+                LIMIT 1
+            ), '')
+            """
+        )
+        senders = await (
+            await conn.execute("SELECT COUNT(*) FROM archive_senders")
+        ).fetchone()
+        names = await (
+            await conn.execute("SELECT COUNT(*) FROM archive_sender_names")
+        ).fetchone()
+        return {"senders": int(senders[0]) if senders else 0, "names": int(names[0]) if names else 0}
+
     async def close(self) -> None:
         if self._conn is not None:
             await self._conn.commit()
@@ -215,9 +323,14 @@ class ArchiveStore:
     async def insert_messages(self, rows: Iterable[dict[str, Any]]) -> list[int]:
         """Insert message rows, skip duplicates, index them in FTS.
 
+        Also maintains the canonical sender registry so identity lookups never
+        depend on the nickname that happened to be current at capture time.
+
         Returns the newly inserted message ids.
         """
         inserted: list[int] = []
+        sender_agg: dict[tuple[str, str], dict[str, Any]] = {}
+        name_agg: dict[tuple[str, str, str], dict[str, Any]] = {}
         async with self._lock:
             conn = self.connection
             await conn.execute("BEGIN")
@@ -272,6 +385,42 @@ class ArchiveStore:
                         ),
                     )
                     await self._upsert_session(conn, row)
+                    sid = str(row.get("sender_id", "") or "")
+                    if sid:
+                        ts = float(row.get("timestamp", time.time()))
+                        platform_key = str(row.get("platform", "") or "")
+                        sender_name = str(row.get("sender_name", "") or "")
+                        is_bot = (
+                            1
+                            if str(row.get("sender_identity", "") or "").startswith("bot")
+                            else 0
+                        )
+                        agg = sender_agg.setdefault(
+                            (platform_key, sid),
+                            {
+                                "name": "",
+                                "name_ts": -1.0,
+                                "first": ts,
+                                "last": ts,
+                                "count": 0,
+                                "bot": 0,
+                            },
+                        )
+                        agg["count"] += 1
+                        agg["first"] = min(agg["first"], ts)
+                        agg["last"] = max(agg["last"], ts)
+                        agg["bot"] = max(agg["bot"], is_bot)
+                        if sender_name and ts >= agg["name_ts"]:
+                            agg["name"] = sender_name
+                            agg["name_ts"] = ts
+                        if sender_name and row.get("role") == "user":
+                            name_agg_entry = name_agg.setdefault(
+                                (platform_key, sid, sender_name),
+                                {"first": ts, "last": ts, "count": 0},
+                            )
+                            name_agg_entry["count"] += 1
+                            name_agg_entry["first"] = min(name_agg_entry["first"], ts)
+                            name_agg_entry["last"] = max(name_agg_entry["last"], ts)
                     if row.get("role") == "user" and row.get("sender_identity"):
                         await conn.execute(
                             """
@@ -289,11 +438,310 @@ class ArchiveStore:
                                 float(row.get("timestamp", time.time())),
                             ),
                         )
+                await self._flush_sender_registry(conn, sender_agg, name_agg)
                 await conn.commit()
             except Exception:
                 await conn.rollback()
                 raise
         return inserted
+
+    @staticmethod
+    async def _flush_sender_registry(
+        conn: aiosqlite.Connection,
+        senders: dict[tuple[str, str], dict[str, Any]],
+        names: dict[tuple[str, str, str], dict[str, Any]],
+    ) -> None:
+        """Upsert this batch's sender identity and nickname history aggregates."""
+        for (platform, sender_id), agg in senders.items():
+            await conn.execute(
+                """
+                INSERT INTO archive_senders
+                    (platform, sender_id, display_name, first_ts, last_ts, message_count, is_bot)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(platform, sender_id) DO UPDATE SET
+                    first_ts = MIN(archive_senders.first_ts, excluded.first_ts),
+                    last_ts = MAX(archive_senders.last_ts, excluded.last_ts),
+                    message_count = archive_senders.message_count + excluded.message_count,
+                    is_bot = MAX(archive_senders.is_bot, excluded.is_bot),
+                    display_name = CASE
+                        WHEN excluded.last_ts >= archive_senders.last_ts
+                             AND excluded.display_name <> ''
+                        THEN excluded.display_name
+                        ELSE archive_senders.display_name
+                    END
+                """,
+                (
+                    platform,
+                    sender_id,
+                    str(agg.get("name") or ""),
+                    float(agg.get("first") or 0.0),
+                    float(agg.get("last") or 0.0),
+                    int(agg.get("count") or 0),
+                    int(agg.get("bot") or 0),
+                ),
+            )
+        for (platform, sender_id, sender_name), agg in names.items():
+            await conn.execute(
+                """
+                INSERT INTO archive_sender_names
+                    (platform, sender_id, sender_name, first_ts, last_ts, message_count)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(platform, sender_id, sender_name) DO UPDATE SET
+                    first_ts = MIN(archive_sender_names.first_ts, excluded.first_ts),
+                    last_ts = MAX(archive_sender_names.last_ts, excluded.last_ts),
+                    message_count = archive_sender_names.message_count + excluded.message_count
+                """,
+                (
+                    platform,
+                    sender_id,
+                    sender_name,
+                    float(agg.get("first") or 0.0),
+                    float(agg.get("last") or 0.0),
+                    int(agg.get("count") or 0),
+                ),
+            )
+
+    async def rebuild_sender_registry(self) -> dict[str, int]:
+        """Rebuild the sender identity tables from scratch (admin/maintenance)."""
+        async with self._lock:
+            result = await self._rebuild_sender_registry(self.connection)
+            await self.connection.commit()
+            return result
+
+    async def _sender_refs(
+        self,
+        ids: list[str],
+        *,
+        platform: str = "",
+    ) -> list[SenderRef]:
+        """Load registry rows (plus nickname history) for canonical ids."""
+        ids = [str(item) for item in ids if str(item).strip()]
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        params: list[Any] = list(ids)
+        sql = f"SELECT * FROM archive_senders WHERE sender_id IN ({placeholders})"
+        if platform:
+            sql += " AND platform = ?"
+            params.append(platform)
+        refs: dict[str, SenderRef] = {}
+        for row in await (await self.connection.execute(sql, params)).fetchall():
+            ref = SenderRef(
+                platform=str(row["platform"] or ""),
+                sender_id=str(row["sender_id"] or ""),
+                display_name=str(row["display_name"] or ""),
+                message_count=int(row["message_count"] or 0),
+                first_ts=float(row["first_ts"] or 0.0),
+                last_ts=float(row["last_ts"] or 0.0),
+                is_bot=bool(row["is_bot"]),
+            )
+            refs[ref.sender_id] = ref
+        if refs:
+            names_sql = (
+                "SELECT sender_id, sender_name FROM archive_sender_names "
+                f"WHERE sender_id IN ({placeholders})"
+            )
+            names_params: list[Any] = list(refs)
+            if platform:
+                names_sql += " AND platform = ?"
+                names_params.append(platform)
+            names_sql += " ORDER BY last_ts DESC"
+            for row in await (
+                await self.connection.execute(names_sql, names_params)
+            ).fetchall():
+                ref = refs.get(str(row["sender_id"] or ""))
+                name = str(row["sender_name"] or "")
+                if ref is not None and name and name not in ref.names:
+                    ref.names.append(name)
+        # Keep order stable with the requested ids.
+        return [refs[sid] for sid in ids if sid in refs]
+
+    async def resolve_sender(
+        self,
+        text: str,
+        *,
+        platform: str = "",
+        limit: int = 50,
+    ) -> SenderResolution:
+        """Resolve an id / nickname / historical nickname to canonical senders.
+
+        Nicknames are matched exactly first (including retired ones) and only
+        then by substring, so renaming never splits a person's history.  When a
+        nickname is shared by several accounts the resolution is marked
+        ``ambiguous`` and all matching accounts are returned.
+        """
+        raw = str(text or "").strip()
+        resolution = SenderResolution(query=raw)
+        if not raw:
+            return resolution
+
+        parsed = parse_identifier(raw)
+        if parsed is not None:
+            parsed_platform, sender_id = parsed
+            refs = await self._sender_refs([sender_id], platform=platform or parsed_platform)
+            if not refs:
+                refs = [SenderRef(platform=platform or parsed_platform, sender_id=sender_id)]
+            resolution.refs = refs
+            resolution.matched_by = "identity" if parsed_platform else "id"
+            resolution.ambiguous = len(refs) > 1
+            return resolution
+
+        from .text import escape_like
+
+        pattern = f"%{escape_like(raw)}%"
+        async with self._lock:
+            exact_rows = await (
+                await self.connection.execute(
+                    """
+                    SELECT sender_id, SUM(message_count) AS count
+                    FROM archive_sender_names
+                    WHERE sender_name = ? COLLATE NOCASE
+                    GROUP BY sender_id
+                    ORDER BY count DESC
+                    LIMIT ?
+                    """,
+                    (raw, max(1, int(limit))),
+                )
+            ).fetchall()
+            matched_by = "name_exact"
+            rows = exact_rows
+            if not rows:
+                matched_by = "name_partial"
+                rows = await (
+                    await self.connection.execute(
+                        """
+                        SELECT sender_id, SUM(message_count) AS count
+                        FROM archive_sender_names
+                        WHERE sender_name LIKE ? ESCAPE '\\'
+                        GROUP BY sender_id
+                        ORDER BY count DESC
+                        LIMIT ?
+                        """,
+                        (pattern, max(1, int(limit))),
+                    )
+                ).fetchall()
+            if not rows:
+                # Legacy/importer rows that predate the registry.
+                rows = await (
+                    await self.connection.execute(
+                        """
+                        SELECT sender_id, COUNT(*) AS count
+                        FROM archive_messages
+                        WHERE sender_id <> '' AND sender_name LIKE ? ESCAPE '\\'
+                        GROUP BY sender_id
+                        ORDER BY count DESC
+                        LIMIT ?
+                        """,
+                        (pattern, max(1, int(limit))),
+                    )
+                ).fetchall()
+        ids = [str(row["sender_id"] or "") for row in rows if str(row["sender_id"] or "")]
+        if not ids:
+            resolution.matched_by = "none"
+            return resolution
+        refs = await self._sender_refs(ids, platform=platform)
+        known = {ref.sender_id for ref in refs}
+        for sid in ids:
+            if sid not in known:
+                refs.append(SenderRef(platform=platform, sender_id=sid))
+        resolution.refs = refs
+        resolution.matched_by = matched_by
+        resolution.ambiguous = len({ref.sender_id for ref in refs}) > 1
+        return resolution
+
+    @staticmethod
+    def sender_sql_clause(
+        resolution: SenderResolution | None,
+        *,
+        prefix: str = "",
+    ) -> tuple[str, list[Any]]:
+        """Return a SQL clause matching every canonical id of a resolution."""
+        if resolution is None or not resolution.ids:
+            return "", []
+        column = f"{prefix}sender_id" if prefix else "sender_id"
+        placeholders = ",".join("?" for _ in resolution.ids)
+        return f"({column} IN ({placeholders}))", list(resolution.ids)
+
+    async def sender_directory(
+        self,
+        query: str = "",
+        *,
+        limit: int = 50,
+        include_bots: bool = False,
+    ) -> list[dict[str, Any]]:
+        """List canonical senders for dashboard autocomplete / identity view."""
+        text = str(query or "").strip()
+        limit = max(1, min(200, int(limit)))
+        sql = "SELECT * FROM archive_senders WHERE 1=1"
+        params: list[Any] = []
+        if not include_bots:
+            sql += " AND is_bot = 0"
+        if text:
+            pattern = f"%{text}%"
+            sql += " AND (sender_id LIKE ? OR display_name LIKE ?)"
+            params.extend([pattern, pattern])
+        sql += " ORDER BY last_ts DESC, message_count DESC LIMIT ?"
+        params.append(limit)
+        async with self._lock:
+            rows = await (await self.connection.execute(sql, params)).fetchall()
+        refs = {
+            str(row["sender_id"] or ""): SenderRef(
+                platform=str(row["platform"] or ""),
+                sender_id=str(row["sender_id"] or ""),
+                display_name=str(row["display_name"] or ""),
+                message_count=int(row["message_count"] or 0),
+                first_ts=float(row["first_ts"] or 0.0),
+                last_ts=float(row["last_ts"] or 0.0),
+                is_bot=bool(row["is_bot"]),
+            )
+            for row in rows
+        }
+        if refs:
+            placeholders = ",".join("?" for _ in refs)
+            for row in await (
+                await self.connection.execute(
+                    "SELECT sender_id, sender_name FROM archive_sender_names "
+                    f"WHERE sender_id IN ({placeholders}) ORDER BY last_ts DESC",
+                    list(refs),
+                )
+            ).fetchall():
+                ref = refs.get(str(row["sender_id"] or ""))
+                name = str(row["sender_name"] or "")
+                if ref is not None and name and name not in ref.names:
+                    ref.names.append(name)
+        return [ref.to_dict() for ref in refs.values()]
+
+    async def sender_history(
+        self,
+        text: str,
+        *,
+        platform: str = "",
+    ) -> dict[str, Any]:
+        """Return identity + nickname timeline for one id or nickname."""
+        resolution = await self.resolve_sender(text, platform=platform)
+        result = resolution.to_dict()
+        if not resolution.ids:
+            return result
+        placeholders = ",".join("?" for _ in resolution.ids)
+        rows = await (
+            await self.connection.execute(
+                "SELECT platform, sender_id, sender_name, first_ts, last_ts, message_count "
+                f"FROM archive_sender_names WHERE sender_id IN ({placeholders}) "
+                "ORDER BY last_ts ASC",
+                list(resolution.ids),
+            )
+        ).fetchall()
+        result["history"] = [
+            {
+                "sender_id": str(row["sender_id"] or ""),
+                "sender_name": str(row["sender_name"] or ""),
+                "first_ts": float(row["first_ts"] or 0.0),
+                "last_ts": float(row["last_ts"] or 0.0),
+                "message_count": int(row["message_count"] or 0),
+            }
+            for row in rows
+        ]
+        return result
 
     @staticmethod
     async def _upsert_session(conn: aiosqlite.Connection, row: dict[str, Any]) -> None:
@@ -966,6 +1414,7 @@ class ArchiveStore:
                 "(SELECT session_id FROM archive_sessions WHERE message_count = 0)"
             )
             await conn.execute("DELETE FROM archive_sessions WHERE message_count = 0")
+            await self._rebuild_sender_registry(conn)
             await conn.commit()
             return {"deleted": len(values), "sessions": sessions}
 
@@ -1004,11 +1453,17 @@ class ArchiveStore:
             where.append("timestamp <= ?")
             params.append(float(end_ts))
         if sender:
-            where.append(
-                "(sender_name LIKE ? OR sender_id = ? OR sender_identity LIKE ?)"
-            )
-            pattern = f"%{sender}%"
-            params.extend([pattern, sender, pattern])
+            resolution = await self.resolve_sender(sender)
+            clause, sender_params = self.sender_sql_clause(resolution)
+            if clause:
+                where.append(clause)
+                params.extend(sender_params)
+            else:
+                where.append(
+                    "(sender_name LIKE ? OR sender_id = ? OR sender_identity LIKE ?)"
+                )
+                pattern = f"%{sender}%"
+                params.extend([pattern, sender, pattern])
         sql = (
             "SELECT * FROM archive_messages WHERE "
             + " AND ".join(where)
@@ -1049,11 +1504,17 @@ class ArchiveStore:
             where.append("m.session_id = ?")
             params.append(session_id)
         if sender:
-            where.append(
-                "(m.sender_name LIKE ? OR m.sender_id = ? OR m.sender_identity LIKE ?)"
-            )
-            pattern = f"%{sender}%"
-            params.extend([pattern, sender, pattern])
+            resolution = await self.resolve_sender(sender)
+            clause, sender_params = self.sender_sql_clause(resolution, prefix="m.")
+            if clause:
+                where.append(clause)
+                params.extend(sender_params)
+            else:
+                where.append(
+                    "(m.sender_name LIKE ? OR m.sender_id = ? OR m.sender_identity LIKE ?)"
+                )
+                pattern = f"%{sender}%"
+                params.extend([pattern, sender, pattern])
         if start_ts is not None:
             where.append("m.timestamp >= ?")
             params.append(float(start_ts))
@@ -1242,6 +1703,7 @@ class ArchiveStore:
             await conn.execute(
                 "DELETE FROM archive_sessions WHERE message_count = 0"
             )
+            await self._rebuild_sender_registry(conn)
             await conn.commit()
             return {"deleted": len(ids), "sessions": sessions}
 

@@ -11,6 +11,7 @@ from typing import Any, Callable
 from quart import request
 
 from .config import cfg
+from .sender import row_sender_label
 
 PLUGIN_NAME = "astrbot_plugin_livingarchive"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/page"
@@ -84,6 +85,8 @@ class ArchivePageApi:
         routes: tuple[tuple[str, Callable, list[str], str], ...] = (
             ("stats", self.stats, ["GET"], "LivingArchive stats"),
             ("sessions", self.sessions, ["GET"], "LivingArchive sessions"),
+            ("senders", self.senders, ["GET"], "LivingArchive sender directory"),
+            ("sender", self.sender_detail, ["GET"], "LivingArchive sender identity history"),
             ("messages", self.messages, ["GET"], "LivingArchive messages"),
             ("messages/detail", self.detail, ["GET"], "LivingArchive message detail"),
             ("export", self.export, ["GET"], "LivingArchive export"),
@@ -149,6 +152,7 @@ class ArchivePageApi:
             "origin": str(row["origin"] or "") if "origin" in row.keys() else "",
             "sender_id": str(row["sender_id"] or ""),
             "sender_name": str(row["sender_name"] or ""),
+            "sender_label": row_sender_label(row),
             "content": content,
             "content_type": str(row["content_type"] or ""),
             "reply_to": str(row["reply_to"] or ""),
@@ -211,6 +215,30 @@ class ArchivePageApi:
                 }
             )
         return _ok({"items": result, "excluded_sessions": len(sessions), "excluded_groups": len(groups)})
+
+    async def senders(self):
+        """Canonical sender directory (account id + nickname history)."""
+        if not self.ready:
+            return _error("LivingArchive 尚未初始化完成")
+        query = _arg("q")
+        try:
+            limit = max(1, min(200, int(_arg("limit", "50") or 50)))
+        except ValueError:
+            limit = 50
+        items = await self.plugin.store.sender_directory(query, limit=limit)
+        return _ok({"items": items, "total": len(items)})
+
+    async def sender_detail(self):
+        """Identity + nickname timeline for one QQ id or nickname."""
+        if not self.ready:
+            return _error("LivingArchive 尚未初始化完成")
+        target = _arg("id") or _arg("sender")
+        if not target:
+            return _error("缺少 id / sender 参数")
+        result = await self.plugin.store.sender_history(target)
+        if not result.get("ids"):
+            return _error(f"未找到发送者：{target}")
+        return _ok(result)
 
     async def messages(self):
         if not self.ready:
