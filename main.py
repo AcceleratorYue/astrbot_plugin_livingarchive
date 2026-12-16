@@ -199,6 +199,7 @@ class LivingArchivePlugin(Star):
         self._tool_cache: dict[str, tuple[float, str, int, bool]] = {}
         set_active_plugin(self)
         self._init_started = False
+        self._providers_bootstrapped = False
 
     async def initialize(self) -> None:
         """发布 archive-read 官方服务并启动后台存储/索引初始化。"""
@@ -277,6 +278,13 @@ class LivingArchivePlugin(Star):
             )
         except Exception as exc:
             logger.warning(f"[LivingArchive] 注册 LLM 工具失败: {exc}")
+
+    @filter.on_astrbot_loaded()
+    async def on_astrbot_loaded(self) -> None:
+        self._providers_bootstrapped = True
+        if not self._terminating:
+            await self.embedding.resolve(force=True)
+            self.embedding.kick()
 
     async def terminate(self) -> None:
         self._terminating = True

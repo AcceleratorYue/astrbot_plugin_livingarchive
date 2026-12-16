@@ -53,13 +53,16 @@ class EmbeddingService:
         if not isinstance(provider, EmbeddingProvider):
             self.provider = None
             self._logged_signature = None
+            boot_wait = not getattr(self.plugin, "_providers_bootstrapped", False)
             now = time.time()
-            if now - self._last_error_log > 300:
+            if not boot_wait and now - self._last_error_log > 300:
                 self._last_error_log = now
                 logger.warning(
                     "[LivingArchive] 没有可用的 Embedding Provider；窗口会先保持 pending，"
                     "仅 BM25 检索可用"
                 )
+            elif boot_wait:
+                logger.info("[LivingArchive] 等待宿主加载 Embedding Provider...")
             return False
         self.provider = provider
         try:
