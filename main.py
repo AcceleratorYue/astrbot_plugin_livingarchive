@@ -26,6 +26,75 @@ from astrbot.api.platform import MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 
+try:
+    from .service_compat import provide_services
+    from .service_protocol import ArchiveReadService
+except ImportError:  # pragma: no cover
+    from service_compat import provide_services  # type: ignore[no-redef]
+    from service_protocol import ArchiveReadService  # type: ignore[no-redef]
+
+
+def _make_probe_event(session_id: str) -> Any:
+    umo = str(session_id or "").strip()
+    parts = umo.split(":", 2)
+    plat = parts[0] if parts else ""
+    mtype = parts[1] if len(parts) > 1 else ""
+    gid = parts[2].strip() if (len(parts) > 2 and "Group" in mtype) else ""
+    return type(
+        "_ArchiveServiceEvent",
+        (),
+        {
+            "unified_msg_origin": umo,
+            "get_platform_name": staticmethod(lambda: plat),
+            "get_group_id": staticmethod(lambda: gid),
+            "get_sender_id": staticmethod(lambda: ""),
+            "get_sender_name": staticmethod(lambda: ""),
+        },
+    )()
+
+
+class _ArchiveReadServiceImpl:
+    def __init__(self, plugin: "LivingArchivePlugin") -> None:
+        self._plugin = plugin
+
+    async def search(
+        self, query: str, *, session_id: str = "", limit: int = 8
+    ) -> dict[str, Any]:
+        if not self._plugin._initialized or self._plugin._terminating:
+            return {"ok": False, "error": "LivingArchive is not ready", "results": []}
+        ev = _make_probe_event(session_id)
+        resp = await self._plugin.search.search(
+            ev, str(query or ""), limit=max(1, min(20, int(limit or 8)))
+        )
+        return self._plugin._bounded_payload(resp)
+
+    async def recent(
+        self, session_id: str, *, limit: int = 20, after: str = "", before: str = ""
+    ) -> dict[str, Any]:
+        if not self._plugin._initialized or self._plugin._terminating:
+            return {"ok": False, "error": "LivingArchive is not ready", "messages": []}
+        ev = _make_probe_event(session_id)
+        return await self._plugin.search.range_messages(
+            ev,
+            session_id=str(session_id or ""),
+            after=str(after or ""),
+            before=str(before or ""),
+            limit=max(1, min(100, int(limit or 20))),
+        )
+
+    async def stats(
+        self, session_id: str = "", *, after: str = "", before: str = ""
+    ) -> dict[str, Any]:
+        if not self._plugin._initialized or self._plugin._terminating:
+            return {"ok": False, "error": "LivingArchive is not ready"}
+        if session_id:
+            ev = _make_probe_event(session_id)
+            return await self._plugin.search.range_stats(
+                ev, session_id=str(session_id), after=str(after or ""), before=str(before or "")
+            )
+        meta = await self._plugin.store.session_meta()
+        return {"ok": True, **meta}
+
 from .core.access import PolicyManager, is_blacklisted
 from .core.config import as_bool, cfg
 from .core.embedding import EmbeddingService
@@ -129,7 +198,14 @@ class LivingArchivePlugin(Star):
         self._last_partial_flush = 0.0
         self._tool_cache: dict[str, tuple[float, str, int, bool]] = {}
         set_active_plugin(self)
-        self._track(self._initialize())
+        self._init_started = False
+
+    async def initialize(self) -> None:
+        """发布 archive-read 官方服务并启动后台存储/索引初始化。"""
+        provide_services(self.context, (ArchiveReadService, _ArchiveReadServiceImpl(self)))
+        if not self._init_started:
+            self._init_started = True
+            self._track(self._initialize())
 
     # ------------------------------------------------------------------ lifecycle
     def _track(self, coro: Any) -> asyncio.Task:

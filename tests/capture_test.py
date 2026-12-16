@@ -42,7 +42,7 @@ class FakeEvent:
         self._group = group
         self._extras: dict[str, object] = {}
         self.message_obj = SimpleNamespace(
-            message_id=f"msg-{time.time_ns()}",
+            message_id=f"msg-{time.time_ns()}-{id(self)}",
             timestamp=time.time(),
             raw_message={"text": text},
             sender=SimpleNamespace(user_id=sender, nickname=sender),

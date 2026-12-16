@@ -4,6 +4,11 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 
 版本号遵循语义化版本；AstrBot Dashboard 与插件市场会读取本文件作为「更新日志」。
 
+## 0.5.4 (2026-12-17)
+
+- 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：新增 `initialize()` 钩子发布 `archive-read` 只读服务（`search` / `recent` / `stats`）及 `contract/archive-read/__init__.pyi` 存根，遵循既有会话作用域与黑名单策略；
+- `_conf_schema.json` 为 `embedding.provider_id` 和 `search.rerank_provider_id` 增加 `select_provider_embedding` / `select_provider_rerank` 模型选择器。
+
 ## 0.5.3 (2026-12-15)
 
 消除唤醒消息重复捕获、媒体跨天复用、清理移入线程、embedding 日志降频。

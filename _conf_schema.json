@@ -172,14 +172,18 @@
         "description": "Embedding 粒度",
         "type": "string",
         "default": "window",
-        "options": ["window", "message"],
+        "options": [
+          "window",
+          "message"
+        ],
         "hint": "window=每 8 条一个窗口；message=每条消息单独 embedding（成本高很多）"
       },
       "provider_id": {
         "description": "Embedding Provider ID",
         "type": "string",
         "default": "",
-        "hint": "留空时使用 AstrBot 第一个 Embedding Provider；建议与 LivingMemory 保持一致"
+        "hint": "留空时使用 AstrBot 第一个 Embedding Provider；建议与 LivingMemory 保持一致",
+        "_special": "select_provider_embedding"
       },
       "batch_size": {
         "description": "Embedding 批大小",
@@ -222,7 +226,8 @@
         "description": "Rerank Provider ID",
         "type": "string",
         "default": "",
-        "hint": "留空时自动使用第一个可用的 Rerank Provider"
+        "hint": "留空时自动使用第一个可用的 Rerank Provider",
+        "_special": "select_provider_rerank"
       },
       "rerank_candidates": {
         "description": "送入 Rerank 的候选数",
