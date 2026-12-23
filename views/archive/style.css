@@ -88,7 +88,13 @@ td.content { white-space: pre-wrap; word-break: break-word; max-width: 680px; }
 .col-session { width: 150px; word-break: break-all; }
 .col-sender { width: 130px; word-break: break-all; }
 .col-role { width: 64px; }
-.pager { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 12px 0 2px; color: var(--muted); font-size: 12px; }
+.pager { display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: 10px 12px; padding: 12px 0 2px; color: var(--muted); font-size: 12px; }
+.pager-info { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.pager-jump { display: inline-flex; align-items: center; gap: 6px; margin-left: 4px; color: var(--muted); font-size: 12px; }
+.pager-jump input {
+  width: 72px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px;
+  background: var(--bg); color: var(--text); font: inherit; font-variant-numeric: tabular-nums;
+}
 dialog {
   width: min(960px, 92vw); max-height: 82vh; border: 1px solid var(--line); border-radius: 12px;
   background: var(--panel); color: var(--text); padding: 0;

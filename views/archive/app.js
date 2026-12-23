@@ -1,5 +1,6 @@
 (() => {
   const getBridge = () => window.AstrBotPluginView || window.AstrBotPluginPage;
+  const AUDIT_LIMIT = 50;
   const state = { offset: 0, limit: 30, total: 0, items: [], sessions: [], stats: null, auditOffset: 0, auditItems: [], auditTotal: 0 };
 
   const $ = (id) => document.getElementById(id);
@@ -112,7 +113,7 @@
     $("audit-status").textContent = "加载中…";
     try {
       const data = await apiGet("audit", {
-        limit: 50,
+        limit: AUDIT_LIMIT,
         offset: state.auditOffset,
         viewer: $("a-viewer").value.trim(),
         session: $("a-session").value.trim(),
@@ -136,12 +137,38 @@
         : `<tr><td colspan="8" class="status">暂无工具调用审计。</td></tr>`;
       const start = state.auditTotal ? state.auditOffset + 1 : 0;
       const end = state.auditOffset + items.length;
+      const auditPage = Math.floor(state.auditOffset / AUDIT_LIMIT) + 1;
+      const auditTotalPages = Math.max(1, Math.ceil(state.auditTotal / AUDIT_LIMIT));
       $("audit-status").textContent = `共 ${state.auditTotal} 条，当前 ${start}-${end}`;
+      const auditPageInfo = $("audit-page-info");
+      if (auditPageInfo) auditPageInfo.textContent = `${auditPage} / ${auditTotalPages}`;
       $("btn-audit-prev").disabled = state.auditOffset <= 0;
       $("btn-audit-next").disabled = end >= state.auditTotal;
+      const auditJumpInput = $("audit-page-jump");
+      if (auditJumpInput) {
+        auditJumpInput.max = String(auditTotalPages);
+        auditJumpInput.value = String(auditPage);
+        auditJumpInput.disabled = auditTotalPages <= 1;
+      }
+      const auditJumpBtn = $("btn-audit-jump");
+      if (auditJumpBtn) auditJumpBtn.disabled = auditTotalPages <= 1;
     } catch (error) {
       $("audit-status").textContent = "加载失败：" + error.message;
     }
+  }
+
+  function jumpToAuditPage() {
+    const totalPages = Math.max(1, Math.ceil(state.auditTotal / AUDIT_LIMIT));
+    const raw = $("audit-page-jump").value.trim();
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      $("audit-status").textContent = `请输入 1 到 ${totalPages} 之间的页码。`;
+      return;
+    }
+    const targetPage = Math.min(totalPages, Math.max(1, parsed));
+    $("audit-page-jump").value = String(targetPage);
+    state.auditOffset = (targetPage - 1) * AUDIT_LIMIT;
+    loadAudit();
   }
 
   function exportAuditCsv() {
@@ -243,6 +270,28 @@
     $("page-info").textContent = `${page} / ${totalPages} · 共 ${state.total} 条`;
     $("btn-prev").disabled = state.offset <= 0;
     $("btn-next").disabled = state.offset + state.limit >= state.total;
+    const jumpInput = $("page-jump");
+    if (jumpInput) {
+      jumpInput.max = String(totalPages);
+      jumpInput.value = String(page);
+      jumpInput.disabled = totalPages <= 1;
+    }
+    const jumpBtn = $("btn-jump");
+    if (jumpBtn) jumpBtn.disabled = totalPages <= 1;
+  }
+
+  function jumpToPage() {
+    const totalPages = Math.max(1, Math.ceil(state.total / state.limit));
+    const raw = $("page-jump").value.trim();
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed) || parsed < 1) {
+      setStatus(`请输入 1 到 ${totalPages} 之间的页码。`, true);
+      return;
+    }
+    const targetPage = Math.min(totalPages, Math.max(1, parsed));
+    $("page-jump").value = String(targetPage);
+    state.offset = (targetPage - 1) * state.limit;
+    search(false);
   }
 
   async function search(reset = true) {
@@ -519,6 +568,8 @@
     $("f-sender").addEventListener("keydown", (event) => { if (event.key === "Enter") search(true); });
     $("btn-prev").addEventListener("click", () => { state.offset = Math.max(0, state.offset - state.limit); search(false); });
     $("btn-next").addEventListener("click", () => { state.offset += state.limit; search(false); });
+    $("btn-jump").addEventListener("click", jumpToPage);
+    $("page-jump").addEventListener("keydown", (event) => { if (event.key === "Enter") jumpToPage(); });
     $("btn-export-json").addEventListener("click", () => exportData("json"));
     $("btn-export-csv").addEventListener("click", () => exportData("csv"));
     $("btn-backup").addEventListener("click", backupNow);
@@ -534,13 +585,15 @@
     $("btn-restore").addEventListener("click", restoreBackup);
     $("btn-audit").addEventListener("click", () => loadAudit(true));
     $("btn-audit-prev").addEventListener("click", () => {
-      state.auditOffset = Math.max(0, state.auditOffset - 50);
+      state.auditOffset = Math.max(0, state.auditOffset - AUDIT_LIMIT);
       loadAudit();
     });
     $("btn-audit-next").addEventListener("click", () => {
-      state.auditOffset += 50;
+      state.auditOffset += AUDIT_LIMIT;
       loadAudit();
     });
+    $("btn-audit-jump").addEventListener("click", jumpToAuditPage);
+    $("audit-page-jump").addEventListener("keydown", (event) => { if (event.key === "Enter") jumpToAuditPage(); });
     $("btn-audit-export").addEventListener("click", exportAuditCsv);
     $("btn-close").addEventListener("click", () => {
       const dialog = $("detail");

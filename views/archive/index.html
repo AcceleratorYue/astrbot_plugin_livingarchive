@@ -127,6 +127,12 @@
         <button id="btn-prev" class="btn" type="button">上一页</button>
         <span id="page-info">0 / 0</span>
         <button id="btn-next" class="btn" type="button">下一页</button>
+        <label class="pager-jump">
+          跳至
+          <input id="page-jump" type="number" min="1" step="1" placeholder="页码" aria-label="目标页码" />
+          页
+        </label>
+        <button id="btn-jump" class="btn" type="button">跳转</button>
       </div>
     </section>
 
@@ -138,7 +144,14 @@
         <input id="a-session" type="text" placeholder="会话" />
         <label class="check"><input id="a-error" type="checkbox" /> 仅错误</label>
         <button id="btn-audit-prev" class="btn" type="button">上一页</button>
+        <span id="audit-page-info" class="pager-info">0 / 0</span>
         <button id="btn-audit-next" class="btn" type="button">下一页</button>
+        <label class="pager-jump">
+          跳至
+          <input id="audit-page-jump" type="number" min="1" step="1" placeholder="页码" aria-label="审计目标页码" />
+          页
+        </label>
+        <button id="btn-audit-jump" class="btn" type="button">跳转</button>
         <button id="btn-audit-export" class="btn" type="button">导出 CSV</button>
         <span id="audit-status" class="status"></span>
       </div>
