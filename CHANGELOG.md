@@ -4,6 +4,11 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 
 版本号遵循语义化版本；AstrBot Dashboard 与插件市场会读取本文件作为「更新日志」。
 
+## 0.5.6 (2026-12-26)
+
+### 修复
+- **窗口向量超过 32,766 后混合检索报错 `too many SQL variables`**：SQLite 单条语句 `?` 参数上限为 32,766，当已 embedding 窗口数超过该上限（本机于 2026-12-24 18:32 跨过）后，向量缓存刷新 `_ensure_vectors()` 调 `get_windows(ids)` 一次传入全部窗口 ID 直接抛 `OperationalError: too many SQL variables`，并连带让整轮混合检索失败（含关键词检索；工具审计中 `12-24 18:34` 起已出现真实报错）。现在 `get_windows` / `get_messages` 按 500 一批分块查询并合并排序；`ArchiveSearch` 向量分支额外加 try/except 兜底，向量侧异常时降级保留 BM25/精确检索结果。
+
 ## 0.5.5 (2026-12-26)
 
 ### 修复

@@ -535,7 +535,12 @@ class ArchiveSearch:
             add(row, rank, "exact", weight=exact_weight)
 
         cross_session = False
-        for window_id, rank in await self._vector_candidates(query, vector_limit):
+        try:
+            vector_candidates = await self._vector_candidates(query, vector_limit)
+        except Exception as exc:
+            logger.warning(f"[LivingArchive] 向量检索失败，降级为关键词检索: {type(exc).__name__}: {exc}")
+            vector_candidates = []
+        for window_id, rank in vector_candidates:
             window = self._windows.get(window_id)
             if not window:
                 continue

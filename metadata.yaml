@@ -3,7 +3,7 @@ display_name: LivingArchive 原文档案
 short_desc: 持久化全量聊天原文，按需检索原始记录
 desc: 为 LivingMemory 提供原文证据层：全量聊天记录持久化、BM25 + 窗口 embedding 混合检索、按会话/用户/全局作用域返回原始消息。
 help: 输入 /archive 查看管理命令；/archive sender <QQ号或昵称> 查看发送者身份与昵称历史；模型可调用 search_chat_archive / read_chat_archive / read_chat_archive_range / archive_chat_stats / verify_archive_memory。
-version: 0.5.5
+version: 0.5.6
 author: AcceleratorYue
 repo: https://github.com/AcceleratorYue/astrbot_plugin_livingarchive
 social_link: https://github.com/AcceleratorYue

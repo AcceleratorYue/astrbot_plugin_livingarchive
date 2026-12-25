@@ -1044,18 +1044,26 @@ class ArchiveStore:
             return list(rows)
 
     async def get_messages(self, ids: Iterable[int]) -> list[aiosqlite.Row]:
-        ids = [int(item) for item in ids]
+        ids = list(dict.fromkeys(int(item) for item in ids))
         if not ids:
             return []
-        placeholders = ",".join("?" for _ in ids)
+        # SQLite MAX_VARIABLE_NUMBER 上限为 32766；向量缓存全量刷新时会一次传入
+        # 全部消息 ID（超过 3.2 万即触发 too many SQL variables）。分批查询后
+        # 仍按原 id 升序返回，保持语义不变。
+        rows_by_id: dict[int, aiosqlite.Row] = {}
         async with self._lock:
-            rows = await (
-                await self.connection.execute(
-                    f"SELECT * FROM archive_messages WHERE id IN ({placeholders}) ORDER BY id",
-                    ids,
-                )
-            ).fetchall()
-            return list(rows)
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = await (
+                    await self.connection.execute(
+                        f"SELECT * FROM archive_messages WHERE id IN ({placeholders})",
+                        chunk,
+                    )
+                ).fetchall()
+                for row in rows:
+                    rows_by_id[int(row["id"])] = row
+        return [rows_by_id[k] for k in sorted(rows_by_id)]
 
     async def get_context(
         self, session_id: str, message_id: int, before: int, after: int
@@ -1084,18 +1092,23 @@ class ArchiveStore:
             return list(rows)
 
     async def get_windows(self, ids: Iterable[int]) -> list[aiosqlite.Row]:
-        ids = [int(item) for item in ids]
+        ids = list(dict.fromkeys(int(item) for item in ids))
         if not ids:
             return []
-        placeholders = ",".join("?" for _ in ids)
+        rows_by_id: dict[int, aiosqlite.Row] = {}
         async with self._lock:
-            rows = await (
-                await self.connection.execute(
-                    f"SELECT * FROM archive_windows WHERE id IN ({placeholders})",
-                    ids,
-                )
-            ).fetchall()
-            return list(rows)
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = await (
+                    await self.connection.execute(
+                        f"SELECT * FROM archive_windows WHERE id IN ({placeholders})",
+                        chunk,
+                    )
+                ).fetchall()
+                for row in rows:
+                    rows_by_id[int(row["id"])] = row
+        return [rows_by_id[k] for k in sorted(rows_by_id)]
 
     async def messages_in_range(
         self, session_id: str, start_id: int, end_id: int
