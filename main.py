@@ -22,7 +22,7 @@ from typing import Any
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageEventResult, filter
 from astrbot.api.event.filter import CustomFilter, PermissionType, permission_type
-from astrbot.api.platform import MessageType
+from astrbot.api.platform import MessageSession, MessageType
 from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools
 
@@ -104,6 +104,7 @@ from .core.maintenance import MaintenanceService
 from .core.media import MediaService
 from .core.page_api import ArchivePageApi
 from .core.persona import resolve_persona_id
+from .core.proactive import ChainMessageView, ProactiveSendCapture, resolve_bot_self_id
 from .core.search import ArchiveSearch
 from .core.sender import row_sender_label
 from .core.store import ArchiveStore
@@ -197,6 +198,7 @@ class LivingArchivePlugin(Star):
         self._llm_tools_registered = False
         self._last_partial_flush = 0.0
         self._tool_cache: dict[str, tuple[float, str, int, bool]] = {}
+        self._proactive_capture = ProactiveSendCapture(self)
         set_active_plugin(self)
         self._init_started = False
         self._providers_bootstrapped = False
@@ -231,6 +233,7 @@ class LivingArchivePlugin(Star):
             await self.maintenance.start()
             self._writer_task = self._track(self._writer_loop())
             self._partial_task = self._track(self._partial_loop())
+            self._install_outbound_hooks()
             if as_bool(cfg(self.config, "tools.enabled", True), True):
                 self._register_tools()
             self._initialized = True
@@ -283,11 +286,13 @@ class LivingArchivePlugin(Star):
     async def on_astrbot_loaded(self) -> None:
         self._providers_bootstrapped = True
         if not self._terminating:
+            self._install_outbound_hooks()
             await self.embedding.resolve(force=True)
             self.embedding.kick()
 
     async def terminate(self) -> None:
         self._terminating = True
+        self._proactive_capture.uninstall()
         set_active_plugin(None)
         try:
             await asyncio.wait_for(self._capture_queue.join(), timeout=5)
@@ -309,6 +314,143 @@ class LivingArchivePlugin(Star):
     def enabled(self) -> bool:
         return as_bool(cfg(self.config, "capture.enabled", True), True)
 
+    def _outbound_capture_enabled(self) -> bool:
+        return (
+            self.enabled
+            and not self._terminating
+            and self._initialized
+            and as_bool(cfg(self.config, "capture.include_proactive_sends", True), True)
+        )
+
+    def _install_outbound_hooks(self) -> None:
+        if not self.enabled or self._terminating:
+            return
+        try:
+            count = self._proactive_capture.ensure_installed(force=True)
+            logger.info(
+                f"[LivingArchive] 主动消息（send_message_to_user / cron / context.send_message）"
+                f"捕获钩子已挂载，覆盖平台适配器 {count} 个"
+            )
+        except Exception as exc:
+            logger.warning(f"[LivingArchive] 主动消息捕获钩子挂载失败: {exc}")
+
+    def _schedule_outbound_capture(
+        self,
+        *,
+        platform_obj: Any,
+        session: Any,
+        components: list[Any],
+        plain_text: str,
+        reply_to: str,
+    ) -> None:
+        """在平台主动通道发送成功后，把实际发出的内容记入捕获队列。"""
+        if not self._outbound_capture_enabled():
+            return
+        try:
+            target = (
+                MessageSession.from_str(session)
+                if isinstance(session, str)
+                else session
+            )
+            session_id = str(target)
+            platform_id = str(getattr(target, "platform_id", "") or "")
+            raw_session_id = str(getattr(target, "session_id", "") or "")
+            message_type = getattr(target, "message_type", None)
+            is_group = message_type == MessageType.GROUP_MESSAGE or (
+                isinstance(message_type, str) and message_type == "GroupMessage"
+            )
+        except Exception:
+            return
+        if not session_id or ":" not in session_id:
+            return
+        group_id = raw_session_id.split("_")[-1] if (is_group and raw_session_id) else ""
+        if self.policy.is_blacklisted(session_id, group_id):
+            return
+        try:
+            platform_name = str(platform_obj.meta().name or "").strip()
+        except Exception:
+            platform_name = platform_id
+        self._track(
+            self._enqueue_outbound_row(
+                platform_name=platform_name or platform_id,
+                session_id=session_id,
+                is_group=is_group,
+                group_id=group_id,
+                components=list(components),
+                plain_text=str(plain_text or ""),
+                reply_to=str(reply_to or ""),
+                platform_obj=platform_obj,
+            )
+        )
+
+    async def _enqueue_outbound_row(
+        self,
+        *,
+        platform_name: str,
+        session_id: str,
+        is_group: bool,
+        group_id: str,
+        components: list[Any],
+        plain_text: str,
+        reply_to: str,
+        platform_obj: Any,
+    ) -> None:
+        if self._terminating:
+            return
+        try:
+            view = ChainMessageView(components, plain_text)
+            media_records: list[dict[str, Any]] = []
+            media_paths: dict[int, str] = {}
+            media_service = getattr(self, "media", None)
+            if media_service is not None:
+                try:
+                    media_records, media_paths = await media_service.save_event_media(view)
+                except Exception as exc:
+                    logger.debug(f"[LivingArchive] outbound media capture failed: {exc}")
+            content = self._redact(await extract_message_content(view, media_paths)).strip()
+            if not content:
+                content = self._redact(plain_text).strip()
+            if not content:
+                return
+            now = time.time()
+            probe = _make_probe_event(session_id)
+            try:
+                persona_id = str(await resolve_persona_id(self.context, probe) or "")
+            except Exception:
+                persona_id = ""
+            sender_id = resolve_bot_self_id(platform_obj, session_id)
+            sender_name = "Bot"
+            sender_identity = f"bot:{sender_id}" if sender_id else "bot"
+            turn_id = uuid.uuid4().hex
+            digest = sha1_text(
+                f"{platform_name}|{session_id}|assistant|proactive|{turn_id}|{content}"
+            )
+            row = {
+                "platform": platform_name,
+                "session_id": session_id,
+                "session_type": "group" if is_group else "private",
+                "group_id": group_id,
+                "message_id": "",
+                "turn_id": turn_id,
+                "role": "assistant",
+                "persona_id": persona_id,
+                "origin": "live",
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "sender_identity": sender_identity,
+                "content": content,
+                "content_type": component_type(view),
+                "reply_to": reply_to,
+                "timestamp": now,
+                "captured_at": now,
+                "raw_json": None,
+                "media_json": dump_json(media_records),
+                "dedup_hash": digest,
+            }
+            await self._capture_queue.put(row)
+        except Exception as exc:
+            logger.debug(f"[LivingArchive] outbound capture failed: {exc}")
+
     def _schedule_capture(
         self,
         event: AstrMessageEvent,
@@ -328,6 +470,10 @@ class LivingArchivePlugin(Star):
         # 同一事件会被 ArchiveCaptureFilter（全量消息）与 on_llm_request（唤醒消息）
         # 各调度一次；这里按事件 extra + (umo, message_id) 去重，避免媒体重复下载/重复建行。
         if role == "user":
+            try:
+                self._proactive_capture.ensure_installed()
+            except Exception:
+                pass
             try:
                 mid = str(getattr(event.message_obj, "message_id", "") or "")
                 umo = str(event.unified_msg_origin or "")

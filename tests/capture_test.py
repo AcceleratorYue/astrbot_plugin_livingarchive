@@ -93,6 +93,9 @@ def make_plugin(policy: FakePolicy):
     plugin._capture_queue = asyncio.Queue()
     plugin._tasks = set()
     plugin.policy = policy
+    from core.proactive import ProactiveSendCapture
+
+    plugin._proactive_capture = ProactiveSendCapture(plugin)
 
     def track(coro):
         task = asyncio.create_task(coro)

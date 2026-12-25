@@ -38,6 +38,12 @@
         "default": false,
         "hint": "默认只保存用户与 bot 的最终文本"
       },
+      "include_proactive_sends": {
+        "description": "保存主动消息与跨会话工具发送",
+        "type": "bool",
+        "default": true,
+        "hint": "捕获 send_message_to_user、定时任务 cron、context.send_message 等绕过普通回复流水线的 Bot 主动发送（按实际目标会话写入 assistant 记录）"
+      },
       "save_media": {
         "description": "保存图片/语音/视频/文件到本地",
         "type": "bool",

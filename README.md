@@ -32,7 +32,7 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 
 ## 它做什么
 
-- 捕获所有会话的文本消息（群聊中 bot 未被 @ 也记录）；
+- 捕获所有会话的文本消息（群聊中 bot 未被 @ 也记录），并记录 Bot 的最终回复与主动发送（`send_message_to_user`、定时任务 cron、`context.send_message` 等，按实际目标会话入库；可用 `capture.include_proactive_sends` 关闭）；
 - 图片、语音、视频、文件在第一次出现时下载到插件数据目录下的 `media/`，消息内容写入本地路径；默认保留 30 天，过期文件由维护任务清理（旧记录里的历史外链不做补抓）；
 - 相同内容跨天/跨会话复用已有媒体文件并刷新 mtime（保留期按最近一次引用重新计时），不会在多个日期目录重复落盘；
 - 唤醒消息的用户回合只捕获一次（采集过滤器与 `on_llm_request` 去重），避免媒体重复下载；

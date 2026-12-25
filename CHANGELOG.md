@@ -4,6 +4,16 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 
 版本号遵循语义化版本；AstrBot Dashboard 与插件市场会读取本文件作为「更新日志」。
 
+## 0.5.5 (2026-12-26)
+
+### 修复
+- **定时任务与模型主动发送未入库**：cron 唤醒（`AgentWakeupEvent`）与模型调用的 `send_message_to_user` 工具最终走 `Context.send_message` → `platform.send_by_session` 直发平台，不经过普通回复的 `on_llm_response` / `RespondStage`，且原 `_skip_event` 会跳过 `agent_wakeup` 事件，导致这类 Bot 消息完全缺失（包括跨会话工具消息）。
+  现在在各平台**实例**上包装 `send_by_session`（`core/proactive.py`）：只捕获实际发送成功的主动通道消息，按**目标会话**写入 `role=assistant` 记录（跨会话消息正确归属接收会话），复用媒体落盘与文本提取并自动进入窗口/索引；与普通回复的 `event.send` 路径零重复，也不介入 `Context.send_message` 的多插件包装链（兼容 AstrNa / smart_segment / voice_reply）。黑名单会话遵循既有策略跳过。
+- 新增配置 `capture.include_proactive_sends`（默认 `true`）。
+
+### 改进
+- 原文档案页与工具审计区分页栏支持「跳至指定页」（输入页码后点击按钮或按 Enter；越界自动收敛到末页）。
+
 ## 0.5.4 (2026-12-17)
 
 - 适配 AstrBot 4.30.5 官方插件间服务（`context.service`）：新增 `initialize()` 钩子发布 `archive-read` 只读服务（`search` / `recent` / `stats`）及 `contract/archive-read/__init__.pyi` 存根，遵循既有会话作用域与黑名单策略；
