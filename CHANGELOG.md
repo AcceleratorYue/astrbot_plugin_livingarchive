@@ -4,6 +4,16 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 
 版本号遵循语义化版本；AstrBot Dashboard 与插件市场会读取本文件作为「更新日志」。
 
+## 0.5.7 (2026-12-26)
+
+### 修复
+- **Bot 发的表情包（QQ 贴纸/动图表情）记录不到**：
+  1. `meme_manager` 的 `send_meme` 工具与 `after_message_sent` 表情补发直接调用 `event.send`（在普通 `on_llm_response` 记录口径与 `platform.send_by_session` 主动发送钩子之外），普通回复附加的表情包图片也走 `event.send` 而非 `send_by_session`；
+  2. `meme_manager` 在发往 aiocqhttp 前会把表情图片替换为自定义组件 `_OneBotSticker`（继承 `BaseMessageComponent` 而非 `Image`，`type=Image`、`sub_type=1`、`file=base64://...`），原组件判断只认 `isinstance(component, Image)`，导致文字抽取完全漏掉该组件、媒体落盘也无法识别。
+  现在同时补齐两层：
+  - 在事件实例上包装 `event.send`（只记 `await original` 成功发出的链；跳过 `AgentWakeupEvent` 与 `tool_call`/`agent_stats` 等控制消息），默认口径 `capture.assistant_source=sent` 直接以实际发出链为准（文本已剥离标签、含表情包，且被门控拦截未发出的回复不再误记）；保留 `llm` 兼容旧口径（旧口径下额外补捕获工具/装饰层发出的图片与表情）。与 `send_by_session` 钩子通过跳过 `agent_wakeup` 保证互不重复。
+  - `extract_message_content` / `component_type` / `MediaService` 增加基于 `ComponentType.Image` 的组件识别，并把 QQ 贴纸标注为 `[表情: …]`；支持 `base64://` 组件解码落盘（按 GIF/PNG/JPG/WEBP 魔数识别扩展名并复用 sha 去重），落盘后清理临时文件。
+
 ## 0.5.6 (2026-12-26)
 
 ### 修复

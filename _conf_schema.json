@@ -44,6 +44,16 @@
         "default": true,
         "hint": "捕获 send_message_to_user、定时任务 cron、context.send_message 等绕过普通回复流水线的 Bot 主动发送（按实际目标会话写入 assistant 记录）"
       },
+      "assistant_source": {
+        "description": "Bot 回复捕获口径",
+        "type": "string",
+        "default": "sent",
+        "options": [
+          "sent",
+          "llm"
+        ],
+        "hint": "sent（默认）= 按平台实际发出的消息链记录（含表情包/图片/Face 与剥离标签后的文本，被拦截未发出的不记）；llm = 兼容旧口径按模型文本输出记录（仅额外补工具/装饰层发出的图片与表情）。"
+      },
       "save_media": {
         "description": "保存图片/语音/视频/文件到本地",
         "type": "bool",

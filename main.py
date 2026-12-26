@@ -104,7 +104,12 @@ from .core.maintenance import MaintenanceService
 from .core.media import MediaService
 from .core.page_api import ArchivePageApi
 from .core.persona import resolve_persona_id
-from .core.proactive import ChainMessageView, ProactiveSendCapture, resolve_bot_self_id
+from .core.proactive import (
+    ChainMessageView,
+    ProactiveSendCapture,
+    install_pipeline_send_hook,
+    resolve_bot_self_id,
+)
 from .core.search import ArchiveSearch
 from .core.sender import row_sender_label
 from .core.store import ArchiveStore
@@ -114,6 +119,7 @@ from .core.text import (
     dump_json,
     extract_message_content,
     format_ts,
+    is_image_component,
     reply_target,
     safe_timestamp,
     sha1_text,
@@ -314,6 +320,10 @@ class LivingArchivePlugin(Star):
     def enabled(self) -> bool:
         return as_bool(cfg(self.config, "capture.enabled", True), True)
 
+    def _assistant_source_mode(self) -> str:
+        value = str(cfg(self.config, "capture.assistant_source", "sent") or "sent").strip().lower()
+        return "llm" if value == "llm" else "sent"
+
     def _outbound_capture_enabled(self) -> bool:
         return (
             self.enabled
@@ -467,6 +477,12 @@ class LivingArchivePlugin(Star):
             pass
         if self._skip_event(event):
             return
+        # 在事件实例上包装 event.send，捕获普通回复 / send_meme / 表情补发等实际发出的链；
+        # 需放在用户去重 return 之前，保证被 on_llm_request 去重的事件也已挂钩。
+        try:
+            install_pipeline_send_hook(self, event)
+        except Exception:
+            pass
         # 同一事件会被 ArchiveCaptureFilter（全量消息）与 on_llm_request（唤醒消息）
         # 各调度一次；这里按事件 extra + (umo, message_id) 去重，避免媒体重复下载/重复建行。
         if role == "user":
@@ -788,11 +804,182 @@ class LivingArchivePlugin(Star):
         role = str(getattr(resp, "role", "") or "")
         tools = list(getattr(resp, "tools_call_name", None) or [])
         if role == "assistant" and not tools:
+            # 默认以平台实际发出的消息链（event.send）为准：包含表情包/图片、已剥离标签的文本，
+            # 且不会把被发送前门控拦截的回复误记进档案。仅在没有挂 event.send 钩子（或显式
+            # 配置 assistant_source=llm）时退回旧的 on_llm_response 文本捕获。
+            try:
+                hooked = bool(event.get_extra("_archive_pipeline_send_hook_installed", False))
+            except Exception:
+                hooked = False
+            if self._assistant_source_mode() != "llm" and hooked:
+                return
             self._schedule_capture(event, role="assistant", resp=resp)
             return
         if as_bool(cfg(self.config, "capture.include_tool_messages", False), False):
             if tools or role == "tool":
                 self._schedule_capture(event, role="tool", resp=resp)
+
+    _PIPELINE_SKIP_TYPES = frozenset(
+        {
+            "tool_call",
+            "tool_result",
+            "agent_stats",
+            "reasoning",
+            "break",
+            "audio_chunk",
+            "chatui_error",
+            "streaming_finish",
+        }
+    )
+
+    def _schedule_pipeline_send_capture(self, event: Any, message: Any) -> None:
+        """``event.send`` 成功后调度一条 Bot 实际发出消息的记录（含表情包/图片/Face）。"""
+        if not self.enabled or self._terminating or not self._initialized:
+            return
+        if getattr(event, "event_kind", "") == "agent_wakeup":
+            # wakeup 走 context_obj.send_message -> platform.send_by_session（已捕获）
+            return
+        if message is None:
+            return
+        mtype = str(getattr(message, "type", "") or "").strip().lower()
+        if mtype in self._PIPELINE_SKIP_TYPES:
+            return
+        components = list(getattr(message, "chain", None) or [])
+        if not components:
+            return
+        try:
+            from astrbot.core.message.components import At, Reply
+
+            if all(isinstance(c, (At, Reply)) for c in components):
+                return
+        except Exception:
+            pass
+        session_id = str(getattr(event, "unified_msg_origin", "") or "")
+        if not session_id:
+            return
+        try:
+            group_id = str(event.get_group_id() or "")
+        except Exception:
+            group_id = ""
+        if self.policy.is_blacklisted(session_id, group_id):
+            return
+
+        has_media = any(
+            is_image_component(c)
+            or c.__class__.__name__ in ("Face", "Record", "Video", "File")
+            for c in components
+        )
+        # legacy 模式：文本仍由 on_llm_response 捕获，这里只补工具/装饰层发出的媒体与表情
+        if self._assistant_source_mode() == "llm" and not has_media:
+            return
+
+        # 防同一 event 上多层包装在极短时间内对同一条链重复调度
+        try:
+            plain_join = "|".join(
+                str(getattr(c, "text", "") or getattr(c, "file", "") or c.__class__.__name__)
+                for c in components
+            )
+            sig = sha1_text(f"{mtype}|{plain_join}")
+            now = time.time()
+            if (
+                event.get_extra("_archive_last_chain_sig") == sig
+                and now - float(event.get_extra("_archive_last_chain_ts", 0.0) or 0.0) < 0.2
+            ):
+                return
+            event.set_extra("_archive_last_chain_sig", sig)
+            event.set_extra("_archive_last_chain_ts", now)
+        except Exception:
+            pass
+
+        self._track(
+            self._enqueue_pipeline_sent_row(
+                event=event,
+                components=components,
+                session_id=session_id,
+                group_id=group_id,
+                plain_fallback="",
+            )
+        )
+
+    async def _enqueue_pipeline_sent_row(
+        self,
+        *,
+        event: Any,
+        components: list[Any],
+        session_id: str,
+        group_id: str,
+        plain_fallback: str,
+    ) -> None:
+        try:
+            view = ChainMessageView(components, plain_fallback)
+            media_records: list[dict[str, Any]] = []
+            media_paths: dict[int, str] = {}
+            media_service = getattr(self, "media", None)
+            if media_service is not None:
+                try:
+                    media_records, media_paths = await media_service.save_event_media(view)
+                except Exception as exc:
+                    logger.debug(f"[LivingArchive] pipeline media capture failed: {exc}")
+            content = self._redact(await extract_message_content(view, media_paths)).strip()
+            if not content:
+                content = self._redact(plain_fallback).strip()
+            if not content:
+                return
+            now = time.time()
+            try:
+                platform = str(event.get_platform_name() or "")
+            except Exception:
+                platform = session_id.split(":", 1)[0]
+            try:
+                is_group = event.get_message_type() == MessageType.GROUP_MESSAGE
+            except Exception:
+                is_group = bool(group_id)
+            try:
+                persona_id = str(await resolve_persona_id(self.context, event) or "")
+            except Exception:
+                persona_id = ""
+            turn_id = ""
+            try:
+                turn_id = str(event.get_extra("archive_turn_id", "") or "")
+                if not turn_id:
+                    turn_id = uuid.uuid4().hex
+                    event.set_extra("archive_turn_id", turn_id)
+            except Exception:
+                turn_id = uuid.uuid4().hex
+            sender_id = str(event.get_self_id() or "")
+            sender_name = "Bot"
+            sender_identity = f"bot:{sender_id}" if sender_id else "bot"
+            reply_to = reply_target(view)
+            ctype = component_type(view)
+            if ctype == "unknown" and content.startswith("[表情:"):
+                ctype = "face"
+            row = {
+                "platform": platform,
+                "session_id": session_id,
+                "session_type": "group" if is_group else "private",
+                "group_id": group_id,
+                "message_id": "",
+                "turn_id": turn_id,
+                "role": "assistant",
+                "persona_id": persona_id,
+                "origin": "live",
+                "sender_id": sender_id,
+                "sender_name": sender_name,
+                "sender_identity": sender_identity,
+                "content": content,
+                "content_type": ctype,
+                "reply_to": reply_to,
+                "timestamp": now,
+                "captured_at": now,
+                "raw_json": None,
+                "media_json": dump_json(media_records),
+                "dedup_hash": sha1_text(
+                    f"{platform}|{session_id}|assistant|{turn_id}|{uuid.uuid4().hex}|{content}"
+                ),
+            }
+            await self._capture_queue.put(row)
+        except Exception as exc:
+            logger.debug(f"[LivingArchive] pipeline chain capture failed: {exc}")
 
     # ------------------------------------------------------------------ tools
     def _consume_tool_budget(self, event: AstrMessageEvent, kind: str = "search") -> bool:

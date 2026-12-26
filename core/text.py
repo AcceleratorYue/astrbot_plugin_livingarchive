@@ -147,6 +147,33 @@ def _media_ref(component: Any, *attrs: str) -> str:
     return ""
 
 
+def is_image_component(component: Any) -> bool:
+    """识别图片/QQ 表情组件（兼容非 Image 子类的 _OneBotSticker 等）。"""
+    try:
+        from astrbot.core.message.components import Image  # type: ignore
+    except Exception:
+        Image = None  # type: ignore
+    if Image is not None and isinstance(component, Image):
+        return True
+    ctype = getattr(component, "type", None)
+    value = getattr(ctype, "value", ctype)
+    return str(value or "").casefold() == "image"
+
+
+def is_sticker_component(component: Any) -> bool:
+    """判断是否为 QQ 动画表情 / 商城贴纸（而非普通聊天图片）。"""
+    if not is_image_component(component):
+        return False
+    if component.__class__.__name__ == "_OneBotSticker":
+        return True
+    try:
+        if int(getattr(component, "sub_type", 0) or 0) == 1:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
 async def extract_message_content(
     event: Any,
     media_paths: dict[int, str] | None = None,
@@ -181,9 +208,21 @@ async def extract_message_content(
             text = (component.text or "").strip()
             if text:
                 parts.append(text)
-        elif isinstance(component, Image):
+        elif is_image_component(component):
             ref = local or _media_ref(component, "url", "path", "file")
-            parts.append(f"[图片: {ref}]" if ref else "[图片]")
+            if is_sticker_component(component):
+                if local:
+                    parts.append(f"[表情: {local}]")
+                else:
+                    summary = str(getattr(component, "summary", "") or "").strip()
+                    if ref:
+                        parts.append(f"[表情: {ref}]")
+                    elif summary:
+                        parts.append(summary if summary.startswith("[") else f"[表情: {summary}]")
+                    else:
+                        parts.append("[表情]")
+            else:
+                parts.append(f"[图片: {ref}]" if ref else "[图片]")
         elif isinstance(component, Record):
             ref = local or _media_ref(component, "url", "path", "file")
             caption = str(getattr(component, "text", "") or "").strip()
@@ -245,7 +284,7 @@ def component_type(event: Any) -> str:
     for component in event.get_messages():
         if isinstance(component, Plain):
             types.append("text")
-        elif isinstance(component, Image):
+        elif is_image_component(component):
             types.append("image")
         elif isinstance(component, Record):
             types.append("voice")

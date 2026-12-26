@@ -9,6 +9,7 @@ path write an absolute local path into the archived content instead.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import mimetypes
 import os
@@ -96,6 +97,7 @@ class MediaService:
             kind = self._kind(component, Image, Record, Video, File)
             if not kind:
                 continue
+            source = ""
             try:
                 source = await asyncio.wait_for(
                     self._materialize(component, kind, File),
@@ -114,6 +116,8 @@ class MediaService:
             except Exception as exc:
                 logger.warning(f"[LivingArchive] media save failed ({kind}): {exc}")
                 continue
+            finally:
+                self._cleanup_temp_source(source)
             if not record:
                 continue
             existing = by_sha.get(record["sha256"])
@@ -126,6 +130,30 @@ class MediaService:
         return records, paths
 
     async def _materialize(self, component: Any, kind: str, file_cls: Any) -> str:
+        # 非 Image 子类的自定义图片组件（如 meme_manager 的 _OneBotSticker）携带
+        # base64:// 内容，没有磁盘路径，先解码为临时文件再交给 _store_file 落盘去重。
+        for attr in ("file", "url"):
+            raw = getattr(component, attr, None)
+            if isinstance(raw, str) and raw.startswith("base64://"):
+                try:
+                    payload = base64.b64decode(raw[9:], validate=False)
+                except Exception:
+                    payload = b""
+                if not payload:
+                    return ""
+                suffix = self._sniff_suffix(payload, kind)
+                fd, tmp = tempfile.mkstemp(prefix="livingarchive_media_", suffix=suffix)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(payload)
+                except Exception:
+                    try:
+                        os.unlink(tmp)
+                    except OSError:
+                        pass
+                    raise
+                return tmp
+
         # File has an explicit async getter.  All other components expose the
         # unified convert_to_file_path() helper.
         if isinstance(component, file_cls):
@@ -167,7 +195,37 @@ class MediaService:
             return "video"
         if isinstance(component, file_cls):
             return "file"
+        ctype = getattr(component, "type", None)
+        value = str(getattr(ctype, "value", ctype) or "").casefold()
+        if value == "image":
+            return "image"
         return ""
+
+    @staticmethod
+    def _sniff_suffix(data: bytes, kind: str) -> str:
+        if data.startswith((b"GIF87a", b"GIF89a")):
+            return ".gif"
+        if data.startswith(b"\x89PNG"):
+            return ".png"
+        if data.startswith(b"\xff\xd8"):
+            return ".jpg"
+        if data.startswith(b"RIFF") and data[8:12] == b"WEBP":
+            return ".webp"
+        if kind == "image":
+            return ".png"
+        return ""
+
+    @staticmethod
+    def _cleanup_temp_source(source: str) -> None:
+        """只清理由本插件物化产生的临时文件，绝不触碰用户/插件本地原图。"""
+        if not source:
+            return
+        path = Path(source)
+        try:
+            if path.parent == Path(tempfile.gettempdir()) and path.name.startswith("livingarchive_media_"):
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     @staticmethod
     def _source_ref(component: Any) -> str:

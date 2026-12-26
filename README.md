@@ -2,7 +2,7 @@
 
 LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory) 的**配套原文证据层**：持久化全量聊天记录，按需返回原始消息，而不是摘要记忆。
 
-- 当前版本：`0.5.6`，更新日志见 [CHANGELOG.md](./CHANGELOG.md)
+- 当前版本：`0.5.7`，更新日志见 [CHANGELOG.md](./CHANGELOG.md)
 - 兼容 AstrBot `>=4.24.2,<5`（在 AstrBot 4.30.2 – 4.30.5 上验证；插件间只读服务 `archive-read` 需 AstrBot `>=4.30.4`，低于此版本自动跳过）
 
 ## 安装与更新
@@ -35,7 +35,8 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
 ## 它做什么
 
 - 捕获所有会话的用户消息（群聊中 bot 未被 @ 也记录）与 Bot 普通回复；
-- 捕获 Bot 的**主动发送与跨会话投递**（`send_message_to_user`、定时任务 cron、`context.send_message` 等）：在平台 `send_by_session` 层只记录实际发送成功的内容，跨会话消息写到接收方会话下，普通回复路径互不重复（可用 `capture.include_proactive_sends` 关闭）；
+- 捕获 Bot 的**普通回复与表情包**（默认 `capture.assistant_source=sent`）：在事件实例 `event.send` 层记录实际发送成功的消息链——包含装饰阶段附加的表情包图片、QQ 贴纸（`[表情: <本地路径>]`，base64 表情自动解码落盘去重）与剥离标签后的文本；被发送前门控拦截或发送失败的内容不记；
+- 捕获 Bot 的**主动发送与跨会话投递**（`send_message_to_user`、定时任务 cron、`context.send_message` 等）：在平台 `send_by_session` 层只记录实际发送成功的内容，跨会话消息写到接收方会话下，两条路径互不重复（可用 `capture.include_proactive_sends` 关闭）；
 - 图片、语音、视频、文件在第一次出现时下载到插件数据目录下的 `media/`，消息内容写入本地路径；默认保留 30 天，过期文件由维护任务清理（旧记录里的历史外链不做补抓）；
 - 相同内容跨天/跨会话复用已有媒体文件并刷新 mtime（保留期按最近一次引用重新计时），不会在多个日期目录重复落盘；
 - 唤醒消息的用户回合只捕获一次（采集过滤器与 `on_llm_request` 去重），避免媒体重复下载；
@@ -73,6 +74,7 @@ LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/as
   - `capture.enabled`：总开关，默认 `true`；
   - `capture.include_proactive_sends`：捕获 `send_message_to_user`、cron、`context.send_message` 等主动发送，默认 `true`；
   - `capture.include_tool_messages`：保存工具调用消息，默认 `false`；
+  - `capture.assistant_source`：Bot 回复捕获口径，`sent`（默认，按 `event.send` 实际发出的链记录，含表情包/贴纸/Face）或 `llm`（兼容旧口径按模型文本输出记录，并额外补捕获装饰/工具层发出的图片与表情）；
   - `capture.redact_patterns`：文本脱敏正则列表（匹配处替换为 `[REDACTED]`）；
   - `capture.save_media` / `media_dir` / `media_keep_days`（默认 30 天，`0` 不清理）/ `media_max_file_mb`（默认 50）/ `media_download_timeout_seconds`（默认 30 秒）；
   - `capture.window_size` / `window_overlap` / `window_idle_seconds`：窗口切分与空闲部分窗口落盘，默认 `8 / 2 / 120`。
@@ -225,7 +227,7 @@ python tests/run_all.py    # 一键跑全部离线回归测试
 python tests/smoke_test.py
 ```
 
-测试覆盖：中文 FTS、去重、窗口切分、session/user/global 作用域、黑名单、上下文读取、主动消息/跨会话投递捕获（`proactive_test.py`）、超 3.2 万 ID 分批查询（`store_chunk_test.py`）、媒体落盘与跨天复用、媒体保留期清理、数据库迁移、Dashboard 接口与插件间只读服务（`service_test.py`）等。
+测试覆盖：中文 FTS、去重、窗口切分、session/user/global 作用域、黑名单、上下文读取、主动消息/跨会话投递捕获（`proactive_test.py`）、表情包与 `event.send` 捕获（`sticker_send_test.py`）、超 3.2 万 ID 分批查询（`store_chunk_test.py`）、媒体落盘与跨天复用、媒体保留期清理、数据库迁移、Dashboard 接口与插件间只读服务（`service_test.py`）等。
 
 ## 目录结构
 

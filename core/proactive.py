@@ -193,3 +193,50 @@ class ProactiveSendCapture:
     def uninstall(self) -> None:
         for key in list(self._hooks.keys()):
             self._unhook_key(key)
+
+
+_EVENT_HOOK_EXTRA = "_archive_pipeline_send_hook_installed"
+
+
+def install_pipeline_send_hook(plugin: Any, event: Any) -> bool:
+    """在事件实例上包装 ``event.send``，捕获普通流水线实际发出的消息链。
+
+    为什么挂在 ``event.send``：
+    - ``send_meme`` 工具、meme_manager 的 ``after_message_sent`` 补发表情都直接调
+      ``event.send``，不经过 ``Context.send_message`` / ``platform.send_by_session``；
+    - 普通回复的 ``on_llm_response`` 拿到的是装饰前文本（不含后续 ``on_decorating_result``
+      追加的表情包，且含未剥离的标签），而 ``event.send`` 的入参才是最终实际发出的链；
+    - 只记录 ``await original`` 成功后的链，被发送前拦截/发送失败的消息不会入库。
+
+    ``AgentWakeupEvent.send`` 内部走 ``context_obj.send_message``（已由平台 ``send_by_session``
+    钩子覆盖），这里跳过以避免重复。
+    """
+    if event is None or getattr(event, "event_kind", "") == "agent_wakeup":
+        return False
+    try:
+        get_extra = getattr(event, "get_extra", None)
+        if callable(get_extra) and get_extra(_EVENT_HOOK_EXTRA, False):
+            return True
+        original_send = getattr(event, "send", None)
+        if not callable(original_send):
+            return False
+        import weakref
+
+        plugin_ref = weakref.ref(plugin)
+
+        async def _wrapped_pipeline_send(message: Any, *args: Any, **kwargs: Any) -> Any:
+            result = await original_send(message, *args, **kwargs)
+            plugin_obj = plugin_ref()
+            if plugin_obj is not None:
+                try:
+                    plugin_obj._schedule_pipeline_send_capture(event, message)
+                except Exception:
+                    pass
+            return result
+
+        event.send = _wrapped_pipeline_send
+        if callable(getattr(event, "set_extra", None)):
+            event.set_extra(_EVENT_HOOK_EXTRA, True)
+        return True
+    except Exception:
+        return False
