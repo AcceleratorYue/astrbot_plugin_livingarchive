@@ -55,7 +55,7 @@ async def _run() -> None:
 
     class _ServiceReg:
         async def require(self, pid, sid, timeout=0):
-            assert pid == "acceleratoryue/astrbot_plugin_forward_reader"
+            assert pid in ("acceleratoryue/astrbot_plugin_better_qq_chat", "acceleratoryue/astrbot_plugin_forward_reader")
             assert sid == "forward-reader"
             assert timeout == 0
             return _Handle()

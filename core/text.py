@@ -262,11 +262,16 @@ async def extract_message_content(
                         _fwd_service_checked = True
                         _req = getattr(getattr(context, "service", None), "require", None)
                         if callable(_req):
-                            _fwd_service = await _req(
+                            for _pid in (
+                                "acceleratoryue/astrbot_plugin_better_qq_chat",
                                 "acceleratoryue/astrbot_plugin_forward_reader",
-                                "forward-reader",
-                                timeout=0,
-                            )
+                            ):
+                                try:
+                                    _fwd_service = await _req(_pid, "forward-reader", timeout=0)
+                                    if _fwd_service is not None:
+                                        break
+                                except Exception:
+                                    continue
                     if _fwd_service is not None:
                         _cand = str(await _fwd_service.summarize_event(event, max_chars=200) or "").strip()
                         raw_ms = str(getattr(event, "message_str", "") or "")

@@ -4,6 +4,10 @@ LivingArchive（AstrBot 插件 `astrbot_plugin_livingarchive`）的版本变更�
 
 版本号遵循语义化版本；AstrBot Dashboard 与插件市场会读取本文件作为「更新日志」。
 
+## 0.5.9 (2026-12-27)
+
+合并转发服务宿主迁移兼容：`forward_reader` 功能已并入 `astrbot_plugin_better_qq_chat` v0.5.0。归档时的 `forward-reader` 服务查询改为先查新宿主 `acceleratoryue/astrbot_plugin_better_qq_chat`、未命中再回退旧独立插件 `forward_reader`（均 `timeout=0`），切换无空窗，老版本独立插件依然可用。
+
 ## 0.5.8 (2026-12-27)
 
 - 新增合并转发内容摘要归档：档案记录包含 `Forward` 组件的消息时，可选对接官方插件 `astrbot_plugin_forward_reader` 的 `forward-reader` 服务（通过 `context.service.require` 零等待 `timeout=0` 获取句柄），将真实的合并转发摘要 `[合并转发·共N条] ...` 写入原文档案，使 BM25 检索和 `read_chat_archive` 能搜到并看懂历史转发内容。
