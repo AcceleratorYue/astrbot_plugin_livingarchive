@@ -177,12 +177,18 @@ def is_sticker_component(component: Any) -> bool:
 async def extract_message_content(
     event: Any,
     media_paths: dict[int, str] | None = None,
+    context: Any = None,
 ) -> str:
     """Extract text and media placeholders from an AstrBot message event.
 
     ``media_paths`` maps a component index to the local path saved by
     :class:`core.media.MediaService`.  When present it replaces the original
     expiring CDN/URL reference in the archived content.
+
+    When ``context`` is provided and the official plugin service ``forward-reader``
+    (from ``astrbot_plugin_forward_reader``) is available, ``Forward`` components
+    are enriched with a readable brief summary instead of only ``[转发: id]``.
+    Missing service or fetch failures fall back to the original ID placeholder.
     """
     try:
         from astrbot.core.message.components import (  # type: ignore
@@ -201,6 +207,9 @@ async def extract_message_content(
         return str(getattr(event, "message_str", "") or "").strip()
 
     local_paths = media_paths or {}
+    _forward_summary_done = False
+    _fwd_service = None
+    _fwd_service_checked = False
     parts: list[str] = []
     for index, component in enumerate(event.get_messages()):
         local = str(local_paths.get(index) or "").strip()
@@ -244,7 +253,33 @@ async def extract_message_content(
                 parts.append(f"[At:{getattr(component, 'qq', '')}]")
         elif isinstance(component, Forward):
             forward_id = str(getattr(component, "id", "") or "")
-            parts.append(f"[转发: {forward_id}]" if forward_id else "[转发消息]")
+            _f_summary = ""
+            # Optional integration with official forward-reader service (AstrBot >=4.30.4).
+            # Uses timeout=0 and per-event caching inside forward-reader so repeated segments do not refetch.
+            if context is not None and not _forward_summary_done:
+                try:
+                    if not _fwd_service_checked:
+                        _fwd_service_checked = True
+                        _req = getattr(getattr(context, "service", None), "require", None)
+                        if callable(_req):
+                            _fwd_service = await _req(
+                                "acceleratoryue/astrbot_plugin_forward_reader",
+                                "forward-reader",
+                                timeout=0,
+                            )
+                    if _fwd_service is not None:
+                        _cand = str(await _fwd_service.summarize_event(event, max_chars=200) or "").strip()
+                        raw_ms = str(getattr(event, "message_str", "") or "")
+                        # Avoid duplicating if caller or forward_reader already injected full text
+                        if _cand.startswith("[合并转发") and "【合并转发内容开始】" not in raw_ms and _cand[:30] not in raw_ms:
+                            _f_summary = _cand
+                            _forward_summary_done = True
+                except Exception:
+                    _f_summary = ""
+            if _f_summary:
+                parts.append(_f_summary)
+            else:
+                parts.append(f"[转发: {forward_id}]" if forward_id else "[转发消息]")
         elif isinstance(component, Reply):
             quoted = getattr(component, "message_str", "") or ""
             if quoted:

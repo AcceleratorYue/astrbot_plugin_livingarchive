@@ -417,7 +417,7 @@ class LivingArchivePlugin(Star):
                     media_records, media_paths = await media_service.save_event_media(view)
                 except Exception as exc:
                     logger.debug(f"[LivingArchive] outbound media capture failed: {exc}")
-            content = self._redact(await extract_message_content(view, media_paths)).strip()
+            content = self._redact(await extract_message_content(view, media_paths, getattr(self, 'context', None))).strip()
             if not content:
                 content = self._redact(plain_text).strip()
             if not content:
@@ -627,7 +627,7 @@ class LivingArchivePlugin(Star):
                     media_records, media_paths = await media_service.save_event_media(event)
                 except Exception as exc:
                     logger.debug(f"[LivingArchive] media capture failed: {exc}")
-            content = self._redact(await extract_message_content(event, media_paths))
+            content = self._redact(await extract_message_content(event, media_paths, getattr(self, 'context', None)))
             if not content:
                 return None
             if not turn_id:
@@ -920,7 +920,7 @@ class LivingArchivePlugin(Star):
                     media_records, media_paths = await media_service.save_event_media(view)
                 except Exception as exc:
                     logger.debug(f"[LivingArchive] pipeline media capture failed: {exc}")
-            content = self._redact(await extract_message_content(view, media_paths)).strip()
+            content = self._redact(await extract_message_content(view, media_paths, getattr(self, 'context', None))).strip()
             if not content:
                 content = self._redact(plain_fallback).strip()
             if not content:

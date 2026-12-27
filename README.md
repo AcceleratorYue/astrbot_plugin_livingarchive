@@ -2,7 +2,7 @@
 
 LivingArchive 是 [LivingMemory](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory) 的**配套原文证据层**：持久化全量聊天记录，按需返回原始消息，而不是摘要记忆。
 
-- 当前版本：`0.5.7`，更新日志见 [CHANGELOG.md](./CHANGELOG.md)
+- 当前版本：`0.5.8`，更新日志见 [CHANGELOG.md](./CHANGELOG.md)
 - 兼容 AstrBot `>=4.24.2,<5`（在 AstrBot 4.30.2 – 4.30.5 上验证；插件间只读服务 `archive-read` 需 AstrBot `>=4.30.4`，低于此版本自动跳过）
 
 ## 安装与更新
